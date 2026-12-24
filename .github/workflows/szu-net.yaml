@@ -1,0 +1,92 @@
+name: Build and release szu-net
+
+on:
+  pull_request:
+  push:
+    tags:
+      - 'szu-net-v*'
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - run: go mod download
+      - run: go vet ./...
+      - run: go test ./...
+      - if: runner.os == 'Linux'
+        run: go test -race ./...
+
+  package:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Build and archive
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for target in linux-amd64 windows-amd64 darwin-arm64 openwrt-arm64; do
+            export GOOS=${target%-*} GOARCH=${target#*-}
+            if [[ $GOOS == openwrt ]]; then GOOS=linux; fi
+            bin=szu-net
+            if [[ $GOOS == windows ]]; then bin+=.exe; fi
+            stage=$(mktemp -d)
+            go build -trimpath -ldflags="-s -w" -o "$stage/$bin" .
+            cp LICENSE README.md config.example.yaml "$stage/"
+            python3 -m zipfile -c "dist/szu-net-$target.zip" "$stage"/*
+            unzip -t "dist/szu-net-$target.zip"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: szu-net-packages
+          path: dist/szu-net-*.zip
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/szu-net-v')
+    needs: package
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: szu-net-packages
+          path: dist
+      - name: Check complete release
+        run: |
+          for target in linux-amd64 windows-amd64 darwin-arm64 openwrt-arm64; do
+            unzip -t "dist/szu-net-$target.zip"
+          done
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/szu-net-linux-amd64.zip
+            dist/szu-net-windows-amd64.zip
+            dist/szu-net-darwin-arm64.zip
+            dist/szu-net-openwrt-arm64.zip
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

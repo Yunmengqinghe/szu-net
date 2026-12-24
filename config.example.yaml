@@ -1,0 +1,11 @@
+username: "123456"
+password: "your_password"
+login:
+  # 删除 interval 可默认单次登录，临时单次登录用 -t 0m。
+  interval: 5m
+  timeout: 10s
+  # 从首次可重试失败起计时，0 表示禁用重试。
+  retry_timeout: 5m
+log:
+  level: info
+  max_days: 7

@@ -1,10 +1,5 @@
-module github.com/nnothing1/szu-srun-login
+module szu-net
 
-go 1.23.2
+go 1.25.0
 
-require github.com/sirupsen/logrus v1.9.3
-
-require (
-	golang.org/x/sys v0.26.0 // indirect
-	gopkg.in/yaml.v3 v3.0.1 // indirect
-)
+require go.yaml.in/yaml/v3 v3.0.4
