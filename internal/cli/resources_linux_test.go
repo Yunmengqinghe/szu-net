@@ -82,7 +82,7 @@ func TestStalledProbeCleanup(t *testing.T) {
 	cfg := config.Config{URLs: []string{addr, addr, addr}, ProbeTimeout: 25 * time.Millisecond}
 	before := snapshot(t, "before")
 	for range 12 {
-		if probeRound(ctx, probeClient, cfg) {
+		if (&networkProbe{client: probeClient}).round(ctx, cfg) {
 			t.Fatal("unexpected TLS success")
 		}
 	}
@@ -98,7 +98,7 @@ func TestResourceSoak(t *testing.T) {
 	if mode == "" {
 		t.Skip("set SZU_SOAK=idle or SZU_SOAK=tls")
 	}
-	path := configFile(t, "")
+	path := configFile(t, "login: {interval: 10m}")
 	if mode == "idle" {
 		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 		defer cancel()
@@ -135,7 +135,7 @@ func TestResourceSoak(t *testing.T) {
 	logFile.maxDays = 7
 	var base sample
 	for i := 1; i <= 5000; i++ {
-		if !probeRound(t.Context(), client, cfg) {
+		if !(&networkProbe{client: client}).round(t.Context(), cfg) {
 			t.Fatal("probe failed", i)
 		}
 		if _, err := logFile.Write([]byte("probe ok\n")); err != nil {

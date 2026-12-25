@@ -24,16 +24,16 @@ var probeClient = &http.Client{
 	},
 }
 
-func reachable(ctx context.Context, c config.Config) bool {
-	return checkNetwork(ctx, probeClient, c)
+type networkProbe struct {
+	client *http.Client
 }
 
-func checkNetwork(ctx context.Context, client *http.Client, c config.Config) bool {
+func (p *networkProbe) check(ctx context.Context, c config.Config) bool {
 	for i := 0; i < c.Attempts; i++ {
 		if i > 0 && !wait(ctx, 5*time.Second) {
 			return false
 		}
-		if probeRound(ctx, client, c) {
+		if p.round(ctx, c) {
 			return true
 		}
 		if ctx.Err() != nil {
@@ -43,15 +43,12 @@ func checkNetwork(ctx context.Context, client *http.Client, c config.Config) boo
 	return false
 }
 
-func probeRound(parent context.Context, client *http.Client, c config.Config) bool {
-	deadline := time.Now().Add(c.ProbeTimeout)
-	for i, addr := range c.URLs {
-		// 慢站点不能耗尽整轮预算。前面节省的时间留给后续站点。
-		budget := time.Until(deadline) / time.Duration(len(c.URLs)-i)
-		if parent.Err() != nil || budget <= 0 {
+func (p *networkProbe) round(ctx context.Context, c config.Config) bool {
+	for _, addr := range c.URLs {
+		if ctx.Err() != nil {
 			return false
 		}
-		if probeSite(parent, client, addr, budget) {
+		if probeSite(ctx, p.client, addr, c.ProbeTimeout) {
 			return true
 		}
 	}

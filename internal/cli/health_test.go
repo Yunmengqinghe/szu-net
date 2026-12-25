@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -26,7 +25,7 @@ type recoveryClient struct {
 func (c recoveryClient) Logout(context.Context, string) (srun.Result, error) { return c.logout() }
 
 func TestLogoutBackoffAndLoginWait(t *testing.T) {
-	path := configFile(t, "")
+	path := configFile(t, "login: {interval: 10m}")
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 622*time.Second)
 		defer cancel()
@@ -57,41 +56,8 @@ func TestLogoutBackoffAndLoginWait(t *testing.T) {
 	})
 }
 
-func TestSharedWindowAfterRestart(t *testing.T) {
-	path := configFile(t, "") + ".lock"
-	synctest.Test(t, func(t *testing.T) {
-		f, err := acquire(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		m := monitor{log: slog.Default()}
-		if err = m.loadWindow(f); err != nil {
-			t.Fatal(err)
-		}
-		for range 4 {
-			m.reserve()
-		}
-		if err = f.Close(); err != nil {
-			t.Fatal(err)
-		}
-		time.Sleep(time.Second)
-		f, err = acquire(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer f.Close()
-		n := monitor{}
-		if err = n.loadWindow(f); err != nil {
-			t.Fatal(err)
-		}
-		if got, _ := n.reserve(); got != 59*time.Second {
-			t.Fatal(got)
-		}
-	})
-}
-
 func TestReloadAndDuplicate(t *testing.T) {
-	path := configFile(t, "")
+	path := configFile(t, "login: {interval: 10m}")
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 		defer cancel()
@@ -105,7 +71,7 @@ func TestReloadAndDuplicate(t *testing.T) {
 			return srun.Online, nil
 		}
 		code, _, diag := execute(ctx, f, "-c", path)
-		if code != 0 || logins != 1 || !strings.Contains(diag, "重新加载") {
+		if code != 0 || logins != 0 {
 			t.Fatal(code, logins, diag)
 		}
 	})
@@ -126,7 +92,7 @@ func TestProbeHealth(t *testing.T) {
 		}
 		return &http.Response{StatusCode: code, Body: http.NoBody, Request: r}, nil
 	})}
-	if !probeRound(t.Context(), client, c) {
+	if !(&networkProbe{client: client}).round(t.Context(), c) {
 		t.Fatal("一个网站可用即可")
 	}
 	c.URLs = []string{"https://a.test"}
@@ -137,7 +103,7 @@ func TestProbeHealth(t *testing.T) {
 			count.Add(1)
 			return &http.Response{StatusCode: 302, Header: http.Header{"Location": []string{"https://portal.test"}}, Body: http.NoBody, Request: r}, nil
 		})}
-		if checkNetwork(t.Context(), bad, c) || count.Load() != 3 || time.Since(start) != 10*time.Second {
+		if (&networkProbe{client: bad}).check(t.Context(), c) || count.Load() != 3 || time.Since(start) != 10*time.Second {
 			t.Fatal("门户重定向不应视为成功", count.Load())
 		}
 	})
@@ -160,5 +126,56 @@ func TestClearDoesNotCreateConfig(t *testing.T) {
 	}
 	if files, err := os.ReadDir(home); err != nil || len(files) > 0 {
 		t.Fatal(files, err)
+	}
+}
+
+func TestRecheckAfterUnconfirmedLogout(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		state          srun.State
+		probes, logins int
+	}{
+		{"外网已恢复", srun.Online, 2, 0},
+		{"门户确认离线", srun.Offline, 1, 1},
+		{"门户状态未知", srun.Unknown, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := configFile(t, "login: {interval: 5m}")
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 21*time.Second)
+				defer cancel()
+				var checks, probes, logouts, logins int
+				client := recoveryClient{fake: fake{
+					status: func(context.Context) (srun.State, error) {
+						checks++
+						if checks == 1 {
+							return srun.Online, nil
+						}
+						return tc.state, nil
+					},
+					login: func(context.Context) (srun.Result, error) { logins++; return srun.LoggedIn, nil },
+				}, logout: func() (srun.Result, error) { logouts++; return "", errors.New("未确认离线") }}
+				code := run(ctx, []string{"-c", path}, func(time.Duration) Client { return client }, io.Discard, io.Discard, nil, func(context.Context, config.Config) bool { probes++; return probes > 1 })
+				if code != 130 || checks != 2 || probes != tc.probes || logins != tc.logins || logouts != 1 {
+					t.Fatal(code, checks, probes, logins, logouts)
+				}
+			})
+		})
+	}
+}
+
+func TestClearStopsMonitorCleanly(t *testing.T) {
+	path := configFile(t, "login: {interval: 5m}")
+	f := fake{status: func(context.Context) (srun.State, error) {
+		if err := config.ClearCredentials(path); err != nil {
+			t.Fatal(err)
+		}
+		return srun.Offline, nil
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	code, _, diag := execute(ctx, f, "-c", path)
+	if code != 0 || diag != "" || busy(path) {
+		t.Fatal(code, diag)
 	}
 }

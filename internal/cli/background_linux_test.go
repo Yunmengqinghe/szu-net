@@ -32,7 +32,7 @@ func TestBackgroundLifecycle(t *testing.T) {
 	} else if os.Getenv("SZU_SOAK") == "year" {
 		days = 365
 	}
-	path := configFile(t, "log: {level: debug}")
+	path := configFile(t, "login: {interval: 10m}\nlog: {level: debug}")
 	logDir := filepath.Join(filepath.Dir(path), ".szu_net", "logs")
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Duration(days)*24*time.Hour)
@@ -117,7 +117,7 @@ func TestBackgroundLifecycle(t *testing.T) {
 			client := &http.Client{Transport: probeTransport(func(r *http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: code, Body: http.NoBody, Request: r}, nil
 			})}
-			return checkNetwork(ctx, client, c)
+			return (&networkProbe{client: client}).check(ctx, c)
 		}
 		// 虚拟时钟中不使用系统监听协程。配置在轮内原子替换，等待前即可发现。
 		watch := func(string) *configWatch { return &configWatch{events: make(chan fsnotify.Event)} }
@@ -140,7 +140,7 @@ func TestBackgroundRealReload(t *testing.T) {
 	if os.Getenv("SZU_SOAK") != "reload" {
 		t.Skip("set SZU_SOAK=reload")
 	}
-	path := configFile(t, "")
+	path := configFile(t, "login: {interval: 10m}")
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var base sample

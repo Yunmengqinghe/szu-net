@@ -147,6 +147,18 @@ func (c *Client) jsonp(ctx context.Context, step, path string, q url.Values) (ma
 				return nil, malformed
 			}
 			fields[name] = *value
+		case "sum_bytes", "sum_seconds", "user_balance", "products_name":
+			var v any
+			dec.UseNumber()
+			if dec.Decode(&v) != nil {
+				return nil, malformed
+			}
+			switch x := v.(type) {
+			case string:
+				fields[name] = x
+			case json.Number:
+				fields[name] = x.String()
+			}
 		case "code":
 			// Portal.js 将 code 和 error 视为互斥的响应格式。
 			return nil, malformed

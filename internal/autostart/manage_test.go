@@ -21,7 +21,7 @@ func TestDefinitions(t *testing.T) {
 			var doc struct {
 				Args []string `xml:"dict>array>string"`
 			}
-			if err := xml.Unmarshal([]byte(body), &doc); err != nil || len(doc.Args) != 3 || doc.Args[2] != "/test/a'b$%.yaml" {
+			if err := xml.Unmarshal([]byte(body), &doc); err != nil || len(doc.Args) != 4 || doc.Args[3] != "/test/a'b$%.yaml" {
 				t.Fatal(err, doc)
 			}
 		case "linux":

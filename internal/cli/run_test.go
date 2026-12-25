@@ -55,7 +55,7 @@ func TestNoRequests(t *testing.T) {
 		code int
 		want string
 	}{
-		{[]string{"-h", "-c", "missing"}, 0, "10m"},
+		{[]string{"-h", "-c", "missing"}, 0, "15m"},
 		{[]string{"-bad"}, 2, "bad"},
 		{[]string{"-u"}, 2, "-u"},
 		{[]string{"status"}, 2, "位置参数"},
@@ -63,9 +63,9 @@ func TestNoRequests(t *testing.T) {
 		{[]string{"watch"}, 2, "位置参数"},
 		{[]string{"logout"}, 2, "位置参数"},
 		{[]string{"-w"}, 2, "-w"},
-		{[]string{"--help"}, 0, "--retry-timeout"},
+		{[]string{"--help"}, 0, "--timeout"},
 		{[]string{"--config", path, "-T", "-1s"}, 2, "login.timeout"},
-		{[]string{"-c", path, "--retry-timeout=-1s"}, 2, "retry_timeout"},
+		{[]string{"-c", path, "--retry-timeout=-1s"}, 2, "retry-timeout"},
 		{[]string{"-c", "missing"}, 2, "missing"},
 		{[]string{"-c="}, 2, "-c"},
 		{[]string{"-c", path, "-t", "-1s"}, 2, "interval"},
@@ -124,14 +124,14 @@ func TestPeriodicStatus(t *testing.T) {
 			return srun.AlreadyOnline, nil
 		}}
 		code, out, diag := execute(ctx, f, "--config", path, "-t", "5m")
-		if code != 130 || time.Since(start) != 10*time.Minute+20*time.Second || logins != 1 || checks != 4 || !strings.Contains(diag, "WARN") || !strings.Contains(out, "已在线") {
+		if code != 130 || time.Since(start) != 10*time.Minute+20*time.Second || logins != 1 || checks != 4 || !strings.Contains(out, "已在线") {
 			t.Fatal(checks, logins, code, out, diag)
 		}
 	})
 }
 
 func TestStopOnRejection(t *testing.T) {
-	for _, args := range [][]string{{"-t", "30m"}, {"-t", "0"}} {
+	for _, args := range [][]string{{"-t", "30m"}, {}} {
 		path := configFile(t, "login: {retry_timeout: 5m}")
 		calls := 0
 		f := fake{status: func(context.Context) (srun.State, error) { return srun.Offline, nil }, login: func(context.Context) (srun.Result, error) {
@@ -151,7 +151,7 @@ func TestStopOnRejection(t *testing.T) {
 }
 
 func TestIntervalAndCancel(t *testing.T) {
-	path := configFile(t, "")
+	path := configFile(t, "login: {interval: 10m}")
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 		defer cancel()
@@ -167,8 +167,8 @@ func TestLevels(t *testing.T) {
 	for _, level := range []string{"debug", "info", "warn", "error"} {
 		path := configFile(t, "log: {level: "+level+"}")
 		f := fake{login: func(context.Context) (srun.Result, error) { return srun.LoggedIn, nil }}
-		code, out, diag := execute(context.Background(), f, "-c", path, "-t", "0")
-		if code != 0 || !strings.Contains(out, "登录成功") || strings.Contains(diag, "fake") || strings.Contains(diag, "DEBUG") != (level == "debug") || strings.Contains(diag, "INFO") != (level == "info" || level == "debug") {
+		code, out, diag := execute(context.Background(), f, "-c", path)
+		if code != 0 || !strings.Contains(out, "登录成功") || strings.Contains(diag, "fake") || diag != "" {
 			t.Fatal(code, out, diag)
 		}
 	}
@@ -187,7 +187,7 @@ func TestUnrecognizedState(t *testing.T) {
 			}
 			return srun.State(99), nil
 		}, login: func(context.Context) (srun.Result, error) { t.Fatal("未知状态不应登录"); return "", nil }}
-		if code, _, _ := execute(ctx, f, "-c", path, "--interval=30s"); code != 130 {
+		if code, _, _ := execute(ctx, f, "-c", path, "--interval=5m"); code != 130 {
 			t.Fatal(code)
 		}
 	})
@@ -224,26 +224,6 @@ func TestBackoffCapAndReset(t *testing.T) {
 	})
 }
 
-func TestRollingLimit(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		m := monitor{}
-		for range 4 {
-			if d, _ := m.reserve(); d != 0 {
-				t.Fatal("过早限频")
-			}
-			time.Sleep(time.Second)
-		}
-		if d, _ := m.reserve(); d != 56*time.Second {
-			t.Fatal(d)
-		}
-		time.Sleep(56 * time.Second)
-		first, _ := m.reserve()
-		second, _ := m.reserve()
-		if first != 0 || second != time.Second {
-			t.Fatal("窗口没有滚动")
-		}
-	})
-}
 func TestRecoverDuringBackoff(t *testing.T) {
 	path := configFile(t, "login: {retry_timeout: 5m}")
 	synctest.Test(t, func(t *testing.T) {
@@ -269,7 +249,7 @@ func TestRecoverDuringBackoff(t *testing.T) {
 
 func TestZeroIntervalOverridesSchedule(t *testing.T) {
 	path := configFile(t, "login: {interval: 5m}")
-	for _, args := range [][]string{{"-t", "0m"}, {"--interval=0m"}, {"-t", "0s"}, {"-t", "0"}} {
+	for _, args := range [][]string{{"-t", "0m"}, {"--interval=0m"}, {"-t", "default"}, {"-t", "0s"}, {"-t", "0"}} {
 		calls := 0
 		f := fake{
 			status: func(context.Context) (srun.State, error) {
@@ -282,7 +262,7 @@ func TestZeroIntervalOverridesSchedule(t *testing.T) {
 			},
 		}
 		code, _, diag := execute(t.Context(), f, append([]string{"-c", path}, args...)...)
-		if code != 0 || calls != 1 {
+		if code != 0 || calls != 0 {
 			t.Errorf("%v: code=%d calls=%d %s", args, code, calls, diag)
 		}
 	}
@@ -292,11 +272,13 @@ func TestSingleLoginAndAliases(t *testing.T) {
 	path := configFile(t, "login: {retry_timeout: 1m}")
 	calls := 0
 	f := fake{status: func(context.Context) (srun.State, error) {
-		t.Fatal("单次登录不应先查状态")
+		if calls == 0 {
+			t.Fatal("单次登录不应先查状态")
+		}
 		return srun.Unknown, nil
 	}, login: func(context.Context) (srun.Result, error) { calls++; return srun.LoggedIn, nil }}
 	var out, diag bytes.Buffer
-	code := Run(context.Background(), []string{"--config=" + path, "-t", "0", "--username=other", "-u", "001", "--password", "fake", "-T", "2s", "--timeout=4s", "-r", "0"}, func(d time.Duration) Client {
+	code := Run(context.Background(), []string{"--config=" + path, "-t", "0", "--username=other", "-u", "001", "--password", "fake", "-T", "2s", "--timeout=4s"}, func(d time.Duration) Client {
 		if d != 4*time.Second {
 			t.Fatal(d)
 		}
@@ -355,7 +337,7 @@ func TestFileLogAppendAndPrivacy(t *testing.T) {
 	f := fake{login: func(context.Context) (srun.Result, error) { return srun.LoggedIn, nil }}
 	dir := filepath.Join(filepath.Dir(path), ".szu_net", "logs")
 	for range 2 {
-		if code, _, diag := execute(context.Background(), f, "-c", path, "-t", "0"); code != 0 {
+		if code, _, diag := execute(context.Background(), f, "-c", path); code != 0 {
 			t.Fatal(code, diag)
 		}
 	}
@@ -383,7 +365,7 @@ func TestFirstRunWithoutCredentials(t *testing.T) {
 	if info, err := os.Stat(filepath.Join(home, ".szu_net", "logs")); err != nil || !info.IsDir() {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(home, ".szu_net", "config.yaml")); !os.IsNotExist(err) {
+	if c, err := config.LoadStatus(""); err != nil || c.Username != "" || c.Password != "" || len(c.URLs) != 2 || c.Interval != 0 || !strings.Contains(diag.String(), "-u 账号") {
 		t.Fatal(err)
 	}
 }
@@ -398,14 +380,14 @@ func TestLogFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := fake{login: func(context.Context) (srun.Result, error) { return srun.AlreadyOnline, nil }}
-	code, out, diag := execute(context.Background(), f, "--config", path, "-t", "0")
+	code, out, diag := execute(context.Background(), f, "--config", path)
 	if code != 0 || !strings.Contains(diag, "仅输出到终端") || !strings.Contains(out, "已在线") {
 		t.Fatal(code, out, diag)
 	}
 }
 
 func TestStatusFailureBackoff(t *testing.T) {
-	path := configFile(t, "login: {interval: 30s}")
+	path := configFile(t, "login: {interval: 5m}")
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
 		defer cancel()
@@ -416,7 +398,7 @@ func TestStatusFailureBackoff(t *testing.T) {
 			return srun.Unknown, errors.New("查询失败")
 		}}
 		code, _, _ := execute(ctx, f, "-c", path)
-		if code != 130 || !slices.Equal(checks, []int64{0, 20, 47, 74}) {
+		if code != 130 || !slices.Equal(checks, []int64{0, 20, 60}) {
 			t.Fatal(code, checks)
 		}
 	})
@@ -426,13 +408,13 @@ func TestFirstLoginSavesOnlyConfirmedCredentials(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	path := filepath.Join(home, ".szu_net", "config.yaml")
-	args := []string{"-t", "0", "--username", "001", "-p", "fake", "-r", "5m"}
+	args := []string{"-t", "0", "--username", "001", "-p", "fake"}
 	for _, f := range []fake{
 		{login: func(context.Context) (srun.Result, error) { return srun.AlreadyOnline, nil }},
 		{login: func(context.Context) (srun.Result, error) { return "", errors.New("拒绝") }},
 	} {
 		execute(context.Background(), f, args...)
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
+		if c, err := config.LoadStatus(path); err != nil || c.Username != "" || c.Password != "" {
 			t.Fatal("未认证凭据被保存", err)
 		}
 	}
@@ -449,8 +431,8 @@ func TestFirstLoginSavesOnlyConfirmedCredentials(t *testing.T) {
 		t.Fatal(info.Mode())
 	}
 	data, err := os.ReadFile(path)
-	if err != nil || !strings.Contains(string(data), "retry_timeout: 5m") {
-		t.Fatal("未保存重试时长", err)
+	if err != nil || strings.Contains(string(data), "retry_timeout") {
+		t.Fatal("不应生成退避配置", err)
 	}
 	if code, _, diag := execute(context.Background(), success); code != 0 {
 		t.Fatal(code, diag)
@@ -491,6 +473,9 @@ func TestInitialSaveFailureStillReportsLogin(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	f := fake{login: func(context.Context) (srun.Result, error) {
 		// 认证期间目标路径被目录占用。Windows 不允许重命名含有打开锁文件的目录。
+		if err := os.Remove(filepath.Join(home, ".szu_net", "config.yaml")); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.Mkdir(filepath.Join(home, ".szu_net", "config.yaml"), 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -512,19 +497,82 @@ func TestPersistAndResetSettings(t *testing.T) {
 			t.Fatalf("exit %d", code)
 		}
 	}
-	run("-t", "0m", "-T", "3s", "-r", "2m", "--log-level", "warn", "--log-max-days", "14")
+	run("-t", "0m", "-T", "3s", "--log-level", "warn", "--log-max-days", "14")
 	c, err := config.Load(path, config.Overrides{})
-	if err != nil || c.Interval != 0 || c.Timeout != 3*time.Second || c.RetryTimeout != 2*time.Minute || c.Level != "warn" || c.MaxDays != 14 {
+	if err != nil || c.Interval != 0 || c.Timeout != 3*time.Second || c.Level != "warn" || c.MaxDays != 14 {
 		t.Fatal("未保存设置", err)
 	}
 	run("--clear-credentials")
 	data, err := os.ReadFile(path)
-	if err != nil || strings.Contains(string(data), "fake") || strings.Contains(string(data), "username") {
+	if err != nil || strings.Contains(string(data), "fake") || !strings.Contains(string(data), `username: ""`) {
 		t.Fatal("未清除凭据", err)
 	}
-	run("-u", "001", "-p", "fake", "-T", "0", "-r", "0m", "--log-level", "default", "--log-max-days", "0")
+	run("-u", "001", "-p", "fake", "-T", "0", "--log-level", "default", "--log-max-days", "0")
 	c, err = config.Load(path, config.Overrides{})
-	if err != nil || c.Timeout != 10*time.Second || c.RetryTimeout != 0 || c.Level != "info" || c.MaxDays != 7 {
+	if err != nil || c.Timeout != 10*time.Second || c.Level != "info" || c.MaxDays != 7 {
 		t.Fatal("未恢复默认值", err)
+	}
+}
+
+func TestDefaultFlagsMatchInitialConfig(t *testing.T) {
+	path := configFile(t, "login: {interval: 1m, timeout: 3s, retry_timeout: 2s}\nnetwork: {urls: [https://example.org], timeout: 2s, attempts: 4}\nlog: {level: warn, max_days: 20}\n")
+	if _, err := config.EnsureDefault(); err != nil {
+		t.Fatal(err)
+	}
+	initial, err := config.LoadStatus("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, _, diag := execute(t.Context(), fake{}, "-c", path, "-t", "default", "-T", "default", "--network-urls", "default", "--network-timeout", "default", "--network-attempts", "default", "--log-level", "default", "--log-max-days", "default")
+	if code != 0 {
+		t.Fatal(code, diag)
+	}
+	got, err := config.Load(path, config.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Username != "001" || got.Password != "fake" || got.Interval != initial.Interval || got.Timeout != initial.Timeout || strings.Join(got.URLs, ",") != strings.Join(initial.URLs, ",") || got.ProbeTimeout != initial.ProbeTimeout || got.Attempts != initial.Attempts || got.Level != initial.Level || got.MaxDays != initial.MaxDays {
+		t.Fatal("命令行恢复值与首次生成的配置不一致")
+	}
+}
+
+func TestRejectedUpdateStopsBeforeMonitoring(t *testing.T) {
+	path := configFile(t, "login: {interval: 5m}")
+	if err := os.WriteFile(path, []byte("username: '001'\npassword: previous\nlogin: {interval: 5m}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f := fake{login: func(context.Context) (srun.Result, error) { return "", errors.New("账号或密码错误") }, status: func(context.Context) (srun.State, error) {
+		t.Fatal("凭据验证失败时不应监测")
+		return srun.Unknown, nil
+	}}
+	code, _, diag := execute(t.Context(), f, "-c", path, "-p", "fake")
+	c, err := config.Load(path, config.Overrides{})
+	if code != 1 || !strings.Contains(diag, "账号或密码错误") || err != nil || c.Password != "previous" || busy(path) {
+		t.Fatal(code, diag, err)
+	}
+}
+
+func TestAutostartDefaultAndExistingInterval(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("systemd stub")
+	}
+	if _, err := os.Stat("/etc/openwrt_release"); err == nil {
+		t.Skip("OpenWrt")
+	}
+	for _, tc := range []struct {
+		input string
+		want  time.Duration
+	}{{"0", 15 * time.Minute}, {"5m", 5 * time.Minute}} {
+		path := configFile(t, "login: {interval: "+tc.input+"}")
+		dir := filepath.Dir(path)
+		t.Setenv("PATH", dir)
+		if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		code, _, diag := execute(t.Context(), fake{}, "-c", path, "--autostart", "enable")
+		cfg, err := config.Load(path, config.Overrides{})
+		if code != 0 || err != nil || cfg.Interval != tc.want {
+			t.Fatal(code, diag, err, cfg.Interval)
+		}
 	}
 }

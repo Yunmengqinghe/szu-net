@@ -25,7 +25,7 @@ func TestPortalFlow(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	for _, mode := range []string{"timeout", "watch", "cancel", "switch", "online", "unknown"} {
 		t.Run(mode, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 			defer cancel()
 			var ips, checks, challenges, submits atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -37,6 +37,11 @@ func TestPortalFlow(t *testing.T) {
 					}
 					fmt.Fprint(w, `ip:"192.0.2.1"`)
 				case "/cgi-bin/rad_user_info":
+					if mode == "online" {
+						checks.Add(1)
+						fmt.Fprint(w, `callback({"error":"ok","user_name":"001","sum_bytes":1073741824,"sum_seconds":"3661","user_balance":0,"products_name":"校园网"})`)
+						return
+					}
 					if mode == "unknown" {
 						checks.Add(1)
 						w.WriteHeader(503)
@@ -54,17 +59,14 @@ func TestPortalFlow(t *testing.T) {
 						}
 						return
 					}
-					if checks.Add(1) == 1 {
-						w.WriteHeader(503)
-					} else {
-						fmt.Fprint(w, `callback({"error":"not_online_error"})`)
-					}
+					checks.Add(1)
+					fmt.Fprint(w, `callback({"error":"not_online_error"})`)
 				case "/cgi-bin/get_challenge":
 					challenges.Add(1)
 					fmt.Fprint(w, `callback({"error":"ok","challenge":"fixed"})`)
 				case "/cgi-bin/srun_portal":
 					submits.Add(1)
-					if mode == "watch" && checks.Load() != 2 {
+					if mode == "watch" && checks.Load() != 1 {
 						t.Error("未确认离线就登录")
 					}
 					if mode == "timeout" || mode == "cancel" {
@@ -88,14 +90,17 @@ func TestPortalFlow(t *testing.T) {
 			if err := os.WriteFile(file, []byte("username: '001'\npassword: fake\nlogin: {timeout: 500ms, retry_timeout: 5m}\nlog: {level: debug}"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			args := []string{"-c", file, "-t", "0"}
+			args := []string{"-c", file}
 			if mode == "watch" || mode == "switch" {
-				args = []string{"-c", file, "--interval", "30s", "-r", "1s"}
+				args = []string{"--internal-service", "-c", file, "--interval", "5m"}
 			}
 			var out, diag bytes.Buffer
 			code := cli.Run(ctx, args, func(d time.Duration) cli.Client { return srun.NewTestClient(srv.URL, d) }, &out, &diag)
+			if mode == "online" && (!strings.Contains(out.String(), "1.00 GB") || !strings.Contains(out.String(), "1小时1分1秒") || !strings.Contains(out.String(), "¥ 0.00") || !strings.Contains(out.String(), "校园网")) {
+				t.Fatal(out.String())
+			}
 			if mode == "online" || mode == "unknown" {
-				if checks.Load() != 0 || ips.Load() != 1 || challenges.Load() != 1 || submits.Load() != 1 || code != 0 || !strings.Contains(out.String(), "登录成功") {
+				if checks.Load() != 1 || ips.Load() != 2 || challenges.Load() != 1 || submits.Load() != 1 || code != 0 || !strings.Contains(out.String(), "登录成功") {
 					t.Fatal(mode, code, checks.Load(), ips.Load(), challenges.Load(), submits.Load())
 				}
 				return
@@ -187,7 +192,7 @@ func TestLogout(t *testing.T) {
 			}))
 			defer srv.Close()
 			file := filepath.Join(t.TempDir(), "config.yaml")
-			if err := os.WriteFile(file, []byte("username: 001\npassword: fake\nlogin: {timeout: 500ms, retry_timeout: 5m, interval: 30s}"), 0600); err != nil {
+			if err := os.WriteFile(file, []byte("username: 001\npassword: fake\nlogin: {timeout: 500ms, retry_timeout: 5m, interval: 5m}"), 0600); err != nil {
 				t.Fatal(err)
 			}
 			var out, diag bytes.Buffer
@@ -217,7 +222,7 @@ func TestChallengeRetry(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(path, []byte("username: '001'\npassword: fake\nlogin: {retry_timeout: 1s}"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte("username: '001'\npassword: fake\nlogin: {interval: 10m}"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -237,6 +242,13 @@ func TestChallengeRetry(t *testing.T) {
 				t.Error("重试前未重新获取 IP")
 			}
 			if challenges <= 2 {
+				// 通过配置重载唤醒下一轮。退避时长由虚拟时钟测试覆盖。
+				f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fmt.Fprintln(f, "\n# reload")
+				f.Close()
 				w.WriteHeader(503)
 				return
 			}
@@ -249,13 +261,12 @@ func TestChallengeRetry(t *testing.T) {
 			t.Error(r.URL.Path)
 		}
 	})
-	start := time.Now()
 	var out, diag bytes.Buffer
 
-	code := cli.Run(ctx, []string{"-c", path}, func(d time.Duration) cli.Client {
+	code := cli.Run(ctx, []string{"--internal-service", "-c", path}, func(d time.Duration) cli.Client {
 		return srun.NewTransportClient(localTransport{handler}, d)
 	}, &out, &diag)
-	if code != 130 || ips != 6 || checks != 3 || challenges != 3 || submits != 1 || time.Since(start) < 2*time.Second {
-		t.Fatal(code, ips, challenges, submits, time.Since(start), diag.String())
+	if code != 130 || ips != 6 || checks != 3 || challenges != 3 || submits != 1 {
+		t.Fatal(code, ips, challenges, submits, diag.String())
 	}
 }

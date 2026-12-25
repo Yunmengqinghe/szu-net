@@ -1,0 +1,97 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"szu-net/internal/config"
+	"szu-net/internal/srun"
+)
+
+type demoClient struct {
+	fake
+	online bool
+}
+
+func (d *demoClient) Status(context.Context) (srun.Session, error) {
+	s := srun.Session{State: srun.Offline, IP: "192.0.2.1"}
+	if d.online {
+		s.State = srun.Online
+		s.Username = "001"
+		s.Product = "校园网"
+		s.Bytes = "1073741824"
+		s.Seconds = "3661"
+		s.Balance = "0"
+	}
+	return s, nil
+}
+func (d *demoClient) Login(context.Context, string, string, string) (srun.Result, error) {
+	d.online = true
+	return srun.LoggedIn, nil
+}
+func (d *demoClient) Logout(context.Context, string) (srun.Result, error) { return "注销成功", nil }
+func demoFactory(time.Duration) Client                                    { return &demoClient{} }
+
+func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == "--internal-monitor" {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		code := Run(ctx, os.Args[1:], demoFactory, os.Stdout, os.Stderr)
+		cancel()
+		os.Exit(code)
+	}
+	os.Exit(m.Run())
+}
+func TestDetachedLifecycle(t *testing.T) {
+	path := configFile(t, "")
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	call := func(want string, args ...string) {
+		t.Helper()
+		var out bytes.Buffer
+		code := Run(ctx, append([]string{"-c", path}, args...), demoFactory, &out, &out)
+		if code != 0 || !strings.Contains(out.String(), want) || strings.Contains(out.String(), "\x1b") || strings.Contains(out.String(), "后台监测已启动，间隔") {
+			t.Fatal(code, out.String())
+		}
+	}
+	call("1.00 GB")
+	if busy(path) {
+		t.Fatal("单次登录未退出")
+	}
+	call("运行中", "-t", "10m")
+	if !busy(path) {
+		t.Fatal("后台未运行")
+	}
+	call("已有进程")
+	call("运行中", "-p", "changed")
+	call("注销成功", "-l")
+	if busy(path) {
+		t.Fatal("注销后仍在监测")
+	}
+	call("运行中")
+	call("已关闭定时监测", "-t", "default")
+	for busy(path) && ctx.Err() == nil {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if busy(path) {
+		t.Fatal("未停止监测")
+	}
+}
+func TestStatusPanel(t *testing.T) {
+	path := configFile(t, "")
+	var out bytes.Buffer
+	code := run(t.Context(), []string{"-s", "-c", path}, func(time.Duration) Client { return &demoClient{online: true} }, &out, &out, nil, func(context.Context, config.Config) bool { return true })
+	for _, want := range []string{"已在线", "001", "192.0.2.1", "1.00 GB", "1小时1分1秒", "¥ 0.00", "校园网", "可用", "未运行"} {
+		if code != 0 || !strings.Contains(out.String(), want) {
+			t.Fatal(code, out.String())
+		}
+	}
+	w := &startup{color: true}
+	panel(t.Context(), w, srun.Session{State: srun.Offline, Product: "\033[1m"}, config.Config{}, false, "")
+	if !strings.Contains(w.String(), "\033[1;91m") || strings.Contains(w.String(), "产品名称") {
+		t.Fatal(w.String())
+	}
+}

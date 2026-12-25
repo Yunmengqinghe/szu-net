@@ -17,7 +17,7 @@ func TestLoad(t *testing.T) {
 	u, p := "001", "secret"
 	o := Overrides{Username: &u, Password: &p}
 	c, err := Load("", o)
-	if err != nil || c.Timeout != 10*time.Second || c.Interval != 10*time.Minute || c.Level != "info" || c.RetryTimeout != 0 || c.MaxDays != 7 {
+	if err != nil || c.Timeout != 10*time.Second || c.Interval != 0 || c.Level != "info" || c.MaxDays != 7 {
 		t.Fatal(c, err)
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -32,20 +32,20 @@ func TestLoad(t *testing.T) {
 	write(path, "username: 001\npassword: secret\nlogin: {interval: 30m, retry_timeout: 5m, timeout: 2s}\nlog: {level: warn, max_days: 14}")
 	interval := "1h"
 	c, err = Load("", Overrides{Interval: &interval})
-	if err != nil || c.Username != "001" || c.Password != p || c.Interval != time.Hour || c.RetryTimeout != 5*time.Minute || c.MaxDays != 14 || c.Timeout != 2*time.Second || c.Level != "warn" {
+	if err != nil || c.Username != "001" || c.Password != p || c.Interval != time.Hour || c.MaxDays != 14 || c.Timeout != 2*time.Second || c.Level != "warn" {
 		t.Fatal(c, err)
 	}
 	zero := "0m"
 	c, err = Load("", Overrides{Interval: &zero})
-	if err != nil || c.Interval != 0 || c.RetryTimeout != 5*time.Minute || c.Timeout != 2*time.Second {
+	if err != nil || c.Interval != 0 || c.Timeout != 2*time.Second {
 		t.Fatal(c, err)
 	}
 	if c, err = Load("", Overrides{}); err != nil || c.Interval != 30*time.Minute {
 		t.Fatal(c, err)
 	}
-	timeout, disabled := "7s", "0"
-	c, err = Load("", Overrides{Timeout: &timeout, RetryTimeout: &disabled})
-	if err != nil || c.Timeout != 7*time.Second || c.RetryTimeout != 0 {
+	timeout := "7s"
+	c, err = Load("", Overrides{Timeout: &timeout})
+	if err != nil || c.Timeout != 7*time.Second {
 		t.Fatal(c, err)
 	}
 	other := filepath.Join(t.TempDir(), "custom")
@@ -54,7 +54,7 @@ func TestLoad(t *testing.T) {
 	}
 	write(other, "username: other\npassword: other\nlogin: {interval: bad}")
 	c, err = Load(other, Overrides{Interval: &interval, Password: &p})
-	if err != nil || c.Username != "other" || c.Password != p || c.Interval != time.Hour || c.RetryTimeout != 0 || c.MaxDays != 7 {
+	if err != nil || c.Username != "other" || c.Password != p || c.Interval != time.Hour || c.MaxDays != 7 {
 		t.Fatal(c, err)
 	}
 	empty := ""
@@ -68,15 +68,13 @@ func TestLoad(t *testing.T) {
 		"log: {level: trace}",
 		"login: {timeout: 0s}",
 		"login: {retry: 3}",
-		"login: {retry_timeout: -1s}",
-		"login: {retry_timeout: 1ms}",
-		"login: {retry_timeout: bogus}",
+
 		"log: {max_days: 0}",
 		"log: {max_days: 1.2}",
 		"login: {retry: 1.2}",
 		"login: {interval: null}",
 		"login: {interval: -1m}",
-		"login: {interval: 29s}",
+		"login: {interval: 4m59s}",
 		"---\n{}\n---\n{}",
 		"password: [secret]",
 	} {
@@ -97,7 +95,7 @@ func TestConfigDirectory(t *testing.T) {
 	if _, err := Load("", Overrides{}); err == nil || !strings.Contains(err.Error(), "-c") {
 		t.Fatal(err)
 	}
-	if cfg, err := Load("../../config.example.yaml", Overrides{}); err != nil || cfg.Interval != 10*time.Minute || cfg.RetryTimeout != 0 || cfg.MaxDays != 7 {
+	if cfg, err := LoadStatus("../../config.example.yaml"); err != nil || cfg.Interval != 0 || cfg.MaxDays != 7 {
 		t.Fatal(cfg, err)
 	}
 }
@@ -147,7 +145,7 @@ func TestSaveInterval(t *testing.T) {
 		t.Fatal(err)
 	}
 	password := "updated"
-	for _, raw := range []string{"5m", "2m", "0m"} {
+	for _, raw := range []string{"5m", "6m", "0m"} {
 		if _, err := LoadAndSave(path, Overrides{Interval: &raw, Password: &password}); err != nil {
 			t.Fatal(err)
 		}
@@ -198,7 +196,7 @@ func TestNetworkOverrides(t *testing.T) {
 			t.Fatal(err)
 		}
 		if reset {
-			if strings.Join(c.URLs, ",") != DefaultURLs || c.ProbeTimeout != 5*time.Second || c.Attempts != 1 {
+			if strings.Join(c.URLs, ",") != DefaultURLs || c.ProbeTimeout != 2*time.Second || c.Attempts != 1 {
 				t.Fatal("默认检测设置错误")
 			}
 		} else if strings.Join(c.URLs, ",") != urls || c.ProbeTimeout != 4*time.Second || c.Attempts != 2 {
@@ -213,10 +211,30 @@ func TestNetworkOverrides(t *testing.T) {
 }
 
 func TestBackoffCap(t *testing.T) {
-	for _, tc := range []struct{ interval, custom, want int }{{600, 0, 300}, {300, 0, 270}, {30, 0, 27}, {600, 120, 120}, {600, 900, 540}} {
-		c := Config{Interval: time.Duration(tc.interval) * time.Second, RetryTimeout: time.Duration(tc.custom) * time.Second}
+	for _, tc := range []struct{ interval, want int }{{600, 300}, {300, 270}, {900, 300}} {
+		c := Config{Interval: time.Duration(tc.interval) * time.Second}
 		if c.BackoffCap() != time.Duration(tc.want)*time.Second {
 			t.Fatal(tc, c.BackoffCap())
 		}
+	}
+}
+
+func TestConcreteDefaults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("username: user\npassword: secret\nlogin: {interval: 5m}\nnetwork: {urls: [https://a.test]}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d := "default"
+	_, err := LoadAndSave(path, Overrides{Interval: &d, Timeout: &d, URLs: &d, Attempts: &d, ProbeTimeout: &d, Level: &d, MaxDays: &d})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || strings.Contains(string(data), "default") || strings.Contains(string(data), "retry_timeout") {
+		t.Fatal(err, string(data))
+	}
+	c, err := Load(path, Overrides{})
+	if err != nil || c.Interval != 0 || strings.Join(c.URLs, ",") != DefaultURLs || c.Timeout != 10*time.Second || c.Attempts != 1 || c.ProbeTimeout != 2*time.Second {
+		t.Fatal(err)
 	}
 }

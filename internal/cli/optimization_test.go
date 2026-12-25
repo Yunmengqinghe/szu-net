@@ -16,41 +16,27 @@ import (
 	"szu-net/internal/config"
 )
 
-func TestProbeSequence(t *testing.T) {
-	c := config.Config{URLs: []string{"https://a.test", "https://b.test", "https://c.test"}, Attempts: 3, ProbeTimeout: 5 * time.Second}
+func TestProbeFixedOrder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		c := config.Config{URLs: []string{"https://a.test", "https://b.test"}, Attempts: 1, ProbeTimeout: 2 * time.Second}
 		var calls []string
 		start := time.Now()
-		client := &http.Client{Transport: probeTransport(func(r *http.Request) (*http.Response, error) {
-			calls = append(calls, r.Method+" "+r.URL.Host)
-			code := 503
-			if len(calls) == 4 {
-				code = 405
+		p := networkProbe{client: &http.Client{Transport: probeTransport(func(r *http.Request) (*http.Response, error) {
+			calls = append(calls, r.URL.Host)
+			if r.URL.Host == "a.test" || len(calls) > 4 {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
 			}
-			if len(calls) == 5 {
-				code = 204
-			}
-			return &http.Response{StatusCode: code, Body: http.NoBody, Request: r}, nil
-		})}
-		want := []string{"HEAD a.test", "HEAD b.test", "HEAD c.test", "HEAD a.test", "GET a.test"}
-		if !checkNetwork(t.Context(), client, c) || !slices.Equal(calls, want) || time.Since(start) != 5*time.Second {
+			return &http.Response{StatusCode: 204, Body: http.NoBody, Request: r}, nil
+		})}}
+		if !p.check(t.Context(), c) || time.Since(start) != 2*time.Second || !p.check(t.Context(), c) || time.Since(start) != 4*time.Second {
 			t.Fatal(calls, time.Since(start))
 		}
-	})
-	synctest.Test(t, func(t *testing.T) {
-		calls := 0
-		client := &http.Client{Transport: probeTransport(func(r *http.Request) (*http.Response, error) {
-			calls++
-			<-r.Context().Done()
-			return nil, r.Context().Err()
-		})}
-		start := time.Now()
-		if checkNetwork(t.Context(), client, c) || calls != 9 || time.Since(start) != 25*time.Second {
+		if p.check(t.Context(), c) || time.Since(start) != 8*time.Second || !slices.Equal(calls, []string{"a.test", "b.test", "a.test", "b.test", "a.test", "b.test"}) {
 			t.Fatal(calls, time.Since(start))
 		}
 	})
 }
-
 func TestConfigWatchReplacement(t *testing.T) {
 	path := configFile(t, "")
 	w := watchConfig(path)
@@ -123,13 +109,40 @@ func TestDynamicProbeList(t *testing.T) {
 		if err != nil || cfg.Attempts != 1 || !slices.Equal(cfg.URLs, urls) {
 			t.Fatal("unexpected configuration", n, err)
 		}
+
 		var visited []string
 		client := &http.Client{Transport: probeTransport(func(r *http.Request) (*http.Response, error) {
+
 			visited = append(visited, r.URL.String())
 			return &http.Response{StatusCode: 503, Body: http.NoBody, Request: r}, nil
 		})}
-		if checkNetwork(t.Context(), client, cfg) || !slices.Equal(visited, urls) {
+		ok := (&networkProbe{client: client}).check(t.Context(), cfg)
+
+		if ok || !slices.Equal(visited, urls) {
 			t.Fatal("expected exactly one pass", visited)
 		}
 	}
+}
+
+func TestProbeFallbackAndRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := config.Config{URLs: []string{"https://a.test", "https://b.test"}, Attempts: 2, ProbeTimeout: 2 * time.Second}
+		var calls []string
+		start := time.Now()
+		p := networkProbe{client: &http.Client{Transport: probeTransport(func(r *http.Request) (*http.Response, error) {
+			calls = append(calls, r.Method+" "+r.URL.Host)
+			code := 503
+			if len(calls) == 3 {
+				code = 405
+			}
+			if r.Method == "GET" {
+				code = 204
+			}
+			return &http.Response{StatusCode: code, Body: http.NoBody, Request: r}, nil
+		})}}
+		want := []string{"HEAD a.test", "HEAD b.test", "HEAD a.test", "GET a.test"}
+		if !p.check(t.Context(), c) || time.Since(start) != 5*time.Second || !slices.Equal(calls, want) {
+			t.Fatal(calls, time.Since(start))
+		}
+	})
 }

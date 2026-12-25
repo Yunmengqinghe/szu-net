@@ -184,7 +184,7 @@ func definition(system, home, exe, path string) (string, string) {
 [Unit]
 Description=SZU network monitor
 [Service]
-ExecStart=%s -c %s
+ExecStart=%s --internal-service -c %s
 Restart=on-abnormal
 RestartSec=30
 [Install]
@@ -196,7 +196,7 @@ WantedBy=default.target
 <!-- Managed by szu-net -->
 <plist version="1.0"><dict>
 <key>Label</key><string>%s</string>
-<key>ProgramArguments</key><array><string>%s</string><string>-c</string><string>%s</string></array>
+<key>ProgramArguments</key><array><string>%s</string><string>--internal-service</string><string>-c</string><string>%s</string></array>
 <key>RunAtLoad</key><true/>
 <key>KeepAlive</key><dict><key>Crashed</key><true/></dict>
 <key>ThrottleInterval</key><integer>30</integer>
@@ -211,7 +211,7 @@ USE_PROCD=1
 start_service() {
  procd_open_instance
  procd_set_param env HOME=%s
- procd_set_param command %s -c %s
+ procd_set_param command %s --internal-service -c %s
  procd_close_instance
 }
 `, quote(home), quote(exe), quote(path))
@@ -224,5 +224,5 @@ const windowsPrelude = `$ErrorActionPreference='Stop'; $user=[Security.Principal
 var windowsScripts = map[string]string{
 	"status":  `if ($task) { $task.State } else { 'Disabled' }`,
 	"disable": `if ($task) { Stop-ScheduledTask -TaskName $name; Unregister-ScheduledTask -TaskName $name -Confirm:$false }`,
-	"enable":  `$a=New-ScheduledTaskAction -Execute $env:SZU_EXE -Argument ('-c "'+$env:SZU_CONFIG+'"'); $t=New-ScheduledTaskTrigger -AtLogOn -User $user.Name; $s=New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; $p=New-ScheduledTaskPrincipal -UserId $user.Name -LogonType Interactive; if ($task) { Stop-ScheduledTask -TaskName $name }; Register-ScheduledTask -TaskName $name -Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null; Start-ScheduledTask -TaskName $name`,
+	"enable":  `$a=New-ScheduledTaskAction -Execute $env:SZU_EXE -Argument ('--internal-service -c "'+$env:SZU_CONFIG+'"'); $t=New-ScheduledTaskTrigger -AtLogOn -User $user.Name; $s=New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; $p=New-ScheduledTaskPrincipal -UserId $user.Name -LogonType Interactive; if ($task) { Stop-ScheduledTask -TaskName $name }; Register-ScheduledTask -TaskName $name -Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null; Start-ScheduledTask -TaskName $name`,
 }

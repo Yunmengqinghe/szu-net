@@ -87,6 +87,7 @@ func TestResponses(t *testing.T) {
 		{2, "callback(", 200, "challenge", false},
 		{2, `callback({"error":"ok"})`, 200, "challenge", false},
 		{3, `callback({"res":"ok","suc_msg":"ip_already_online_error"})`, 200, "已在线", false},
+		{3, `callback({"res":"fail","error_msg":"password_error"})`, 200, "账号或密码错误", false},
 		{3, `callback({"res":"fail","error_msg":"拒绝 fake https://secret"})`, 200, "拒绝", false},
 		{3, `callback({"res":"fail","res":"ok"})`, 200, "未知", false},
 		{3, `callback({"res":"fail","error":"account_locked"})`, 200, "锁定", false},

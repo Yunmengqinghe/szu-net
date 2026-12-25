@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"os"
 	"time"
 
 	"szu-net/internal/config"
@@ -12,27 +11,13 @@ import (
 )
 
 type monitor struct {
-	window  *os.File
+	session srun.Session
 	changed func() bool
 	cfg     config.Config
 	client  Client
 	log     *slog.Logger
 	probe   func(context.Context, config.Config) bool
-	starts  [4]time.Time
 	delay   time.Duration
-}
-
-// 登录和注销共享窗口。限频结束后重新确认当前终端状态。
-func (m *monitor) reserve() (time.Duration, error) {
-	if d := time.Until(m.starts[0].Add(time.Minute)); d > 0 {
-		return d, nil
-	}
-	copy(m.starts[:], m.starts[1:])
-	m.starts[3] = time.Now()
-	if m.window != nil {
-		return 0, m.saveWindow()
-	}
-	return 0, nil
 }
 
 func (m *monitor) retry(err error) (srun.Result, time.Duration, error) {
@@ -52,6 +37,7 @@ func (m *monitor) retry(err error) (srun.Result, time.Duration, error) {
 func (m *monitor) round(ctx context.Context) (srun.Result, time.Duration, error) {
 	c := m.cfg
 	session, err := m.client.Status(ctx)
+	m.session = session
 	if err != nil {
 		return m.retry(err)
 	}
@@ -69,9 +55,7 @@ func (m *monitor) round(ctx context.Context) (srun.Result, time.Duration, error)
 		if m.changed != nil && m.changed() {
 			return "", 0, nil
 		}
-		if d, e := m.reserve(); d > 0 || e != nil {
-			return "", d, e
-		}
+
 		m.log.Warn("外网持续不可达，尝试注销当前终端")
 		if _, err = m.client.Logout(ctx, c.Username); err != nil {
 			if ctx.Err() != nil {
@@ -87,9 +71,7 @@ func (m *monitor) round(ctx context.Context) (srun.Result, time.Duration, error)
 	if m.changed != nil && m.changed() {
 		return "", 0, nil
 	}
-	if d, e := m.reserve(); d > 0 || e != nil {
-		return "", d, e
-	}
+
 	result, err := m.client.Login(ctx, c.Username, c.Password, session.IP)
 	if err != nil {
 		if ctx.Err() != nil {

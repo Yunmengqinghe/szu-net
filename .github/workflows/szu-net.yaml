@@ -70,8 +70,7 @@ jobs:
             if [[ $GOOS == windows ]]; then bin+=.exe; fi
             stage=$(mktemp -d)
             go build -trimpath -ldflags="-s -w" -o "$stage/$bin" .
-            cp LICENSE README.md config.example.yaml "$stage/"
-            python3 -m zipfile -c "dist/szu-net-$target.zip" "$stage"/*
+            python3 -m zipfile -c "dist/szu-net-$target.zip" "$stage/$bin"
             unzip -t "dist/szu-net-$target.zip"
           done
       - uses: actions/upload-artifact@v7.0.2

@@ -22,10 +22,6 @@ type Client interface {
 	Status(context.Context) (srun.Session, error)
 }
 
-func Run(ctx context.Context, args []string, newClient func(time.Duration) Client, stdout, stderr io.Writer) int {
-	return run(ctx, args, newClient, stdout, stderr, watchConfig, reachable)
-}
-
 func run(ctx context.Context, args []string, newClient func(time.Duration) Client, stdout, stderr io.Writer, watch func(string) *configWatch, probe func(context.Context, config.Config) bool) int {
 	o, err := parse(args)
 	if errors.Is(err, flag.ErrHelp) {
@@ -37,7 +33,42 @@ func run(ctx context.Context, args []string, newClient func(time.Duration) Clien
 		usage(stderr)
 		return 2
 	}
+	if o.path == "" && !o.clear && o.autostart == "" {
+		created, e := config.EnsureDefault()
+		if e != nil {
+			fmt.Fprintln(stderr, "无法初始化配置", e)
+			return 2
+		}
+		if created {
+			fmt.Fprintln(stdout, "已生成默认配置 ~/.szu_net/config.yaml")
+		}
+	}
+	if o.status {
+		c, e := config.LoadStatus(o.path)
+		if e != nil {
+			fmt.Fprintln(stderr, e)
+			return 2
+		}
+		session, e := newClient(c.Timeout).Status(ctx)
+		net := "不可达"
+		if probe(ctx, c) {
+			net = "可用"
+		}
+		panel(ctx, stdout, session, c, busy(c.Path), net)
+		if e != nil {
+			fmt.Fprintln(stderr, e)
+			return 1
+		}
+		return 0
+	}
 	if o.autostart != "" {
+		var resume bool
+		if o.autostart == "disable" {
+			if c, e := config.Load(o.path, config.Overrides{}); e == nil {
+				resume = c.Interval > 0 && busy(c.Path)
+			}
+		}
+
 		if o.autostart == "enable" {
 			c, e := config.Load(o.path, config.Overrides{})
 			if e != nil {
@@ -45,10 +76,24 @@ func run(ctx context.Context, args []string, newClient func(time.Duration) Clien
 				return 2
 			}
 			o.path = c.Path
+			if c.Interval == 0 {
+				interval := fmt.Sprintf("%dm", config.DefaultInterval/time.Minute)
+				if _, e = config.LoadAndSave(c.Path, config.Overrides{Interval: &interval}); e != nil {
+					fmt.Fprintln(stderr, e)
+					return 2
+				}
+			}
 		}
 		if err := autostart.Manage(ctx, o.autostart, o.path, stdout); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
+		}
+		if resume {
+			args := []string{}
+			if o.path != "" {
+				args = []string{"-c", o.path}
+			}
+			return detach(ctx, args, stdout, stderr)
 		}
 		return 0
 	}
@@ -62,17 +107,31 @@ func run(ctx context.Context, args []string, newClient func(time.Duration) Clien
 	}
 	files := prepareLogs(stderr)
 	load := config.LoadAndSave
-	if o.logout {
+	stopOnly := false
+	if raw := o.overrides.Interval; raw != nil && o.overrides.Username == nil && o.overrides.Password == nil && !o.logout {
+		if d, e := time.ParseDuration(*raw); *raw == "default" || e == nil && d == 0 {
+			load = config.StopMonitoring
+			stopOnly = true
+		}
+	}
+	verify := !o.logout && (o.overrides.Username != nil || o.overrides.Password != nil)
+	if o.logout || verify {
 		load = config.Load
 	}
 	cfg, err := load(o.path, o.overrides)
 	if err != nil {
+		if o.path == "" && o.overrides.Username == nil && o.overrides.Password == nil {
+			if c, e := config.LoadStatus(""); e == nil && (c.Username == "" || c.Password == "") {
+				fmt.Fprintln(stderr, "尚未设置账号和密码，请执行 ./szu-net -u 账号 -p 密码")
+				return 2
+			}
+		}
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
+
 	if o.logout {
 		cfg.Interval = 0
-		cfg.RetryTimeout = 0
 	}
 	path := cfg.Path
 	if resolved, e := filepath.EvalSymlinks(path); e == nil {
@@ -84,14 +143,49 @@ func run(ctx context.Context, args []string, newClient func(time.Duration) Clien
 		return 2
 	}
 	if lock == nil {
-		if o.logout {
-			fmt.Fprintln(stderr, "请先停止监测再注销")
-			return 2
+		_, missing := os.Stat(path)
+		if o.logout || verify || (cfg.Interval == 0 && (!stopOnly || os.IsNotExist(missing))) {
+			marker := path + ".stop"
+			if e = os.Mkdir(marker, 0700); e != nil {
+				fmt.Fprintln(stderr, e)
+				return 1
+			}
+			deadline := time.Now().Add(30 * time.Second)
+			for lock == nil && time.Now().Before(deadline) && wait(ctx, 100*time.Millisecond) {
+				lock, e = acquire(path + ".lock")
+				if e != nil {
+					break
+				}
+			}
+			if cleanupErr := os.Remove(marker); cleanupErr != nil {
+				if lock != nil {
+					lock.Close()
+				}
+				fmt.Fprintln(stderr, cleanupErr)
+				return 1
+			}
+			if lock == nil {
+				fmt.Fprintln(stderr, "未能停止监测")
+				return 2
+			}
+		} else {
+			if stopOnly {
+				fmt.Fprintln(stdout, "已关闭定时监测，已有进程将自动退出")
+			} else {
+				fmt.Fprintln(stdout, "已有进程运行，监测进程将自动读取配置")
+			}
+			return 0
 		}
-		fmt.Fprintln(stdout, "已有进程运行，监测进程将自动读取配置")
-		return 0
 	}
 	defer lock.Close()
+	if stopOnly {
+		fmt.Fprintln(stdout, "已关闭定时监测，保留当前连接")
+		return 0
+	}
+	if cfg.Interval > 0 && stopping(path) {
+		fmt.Fprintln(stderr, "监测正在停止，请稍后再试")
+		return 1
+	}
 	info, _ := os.Stat(cfg.Path)
 	var level slog.Level
 	if err := level.UnmarshalText([]byte(cfg.Level)); err != nil {
@@ -102,14 +196,10 @@ func run(ctx context.Context, args []string, newClient func(time.Duration) Clien
 	current.Set(level)
 	files.maxDays = cfg.MaxDays
 	results := slog.New(slog.NewTextHandler(files, nil))
-	log := slog.New(slog.NewTextHandler(io.MultiWriter(stderr, files), &slog.HandlerOptions{Level: &current}))
-	log.Debug("请求设置", "timeout", cfg.Timeout, "retry_timeout", cfg.RetryTimeout)
+	log := slog.New(slog.NewTextHandler(files, &slog.HandlerOptions{Level: &current}))
+	log.Debug("请求设置", "timeout", cfg.Timeout)
 	log.Info("启动", "logout", o.logout, "interval", cfg.Interval)
 	m := monitor{changed: func() bool { return fileChanged(cfg.Path, info) }, probe: probe, cfg: cfg, client: newClient(cfg.Timeout), log: log}
-	if err = m.loadWindow(lock); err != nil {
-		fmt.Fprintln(stderr, err)
-		return 2
-	}
 	var watcher *configWatch
 	if cfg.Interval > 0 && watch != nil {
 		watcher = watch(cfg.Path)
@@ -120,6 +210,7 @@ func run(ctx context.Context, args []string, newClient func(time.Duration) Clien
 		}
 	}
 	var reportedOnline bool
+	first := true
 	var nextReport time.Time
 	for ctx.Err() == nil {
 		if cfg.Interval > 0 && log.Enabled(ctx, slog.LevelDebug) && !time.Now().Before(nextReport) {
@@ -128,24 +219,12 @@ func run(ctx context.Context, args []string, newClient func(time.Duration) Clien
 		}
 		var next time.Duration
 		var result srun.Result
-		if o.logout || cfg.Interval == 0 {
-			for {
-				d, e := m.reserve()
-				if e != nil {
-					fmt.Fprintln(stderr, e)
-					return 2
-				}
-				if d == 0 {
-					break
-				}
-				if !wait(ctx, d) {
-					return 130
-				}
-			}
+		if o.logout || cfg.Interval == 0 || first && verify {
 			if o.logout {
 				result, err = m.client.Logout(ctx, cfg.Username)
 			} else {
 				result, err = m.client.Login(ctx, cfg.Username, cfg.Password, "")
+				next = cfg.Interval
 			}
 		} else {
 			result, next, err = m.round(ctx)
@@ -164,38 +243,96 @@ func run(ctx context.Context, args []string, newClient func(time.Duration) Clien
 			fmt.Fprintln(stderr, err)
 			return 1
 		} else if result != "" {
-			if result == srun.LoggedIn {
-				if saved, saveErr := cfg.SaveInitial(); saveErr != nil {
-					const msg = "无法保存账号密码，请检查 ~/.szu_net 目录权限和文件系统"
+			if first && verify && result == srun.AlreadyOnline {
+				fmt.Fprintln(stderr, "当前已在线，无法验证新凭据。请先注销再更新账号或密码。")
+				return 1
+			}
+			if result == srun.LoggedIn && first && verify {
+				// 登录期间文件可能已被另一个命令更新，避免覆盖它。
+				var saveErr error
+				if fileChanged(cfg.Path, info) {
+					saveErr = errors.New("配置已变化")
+				} else {
+					var updated config.Config
+					updated, saveErr = config.LoadAndSave(o.path, o.overrides)
+					if saveErr == nil {
+						_, saveErr = updated.SaveInitial()
+					}
+				}
+				if saveErr != nil {
+					msg := "无法保存账号密码：" + saveErr.Error()
 					fmt.Fprintln(stderr, msg)
 					results.Warn(msg)
-				} else if saved {
+					if cfg.Interval > 0 {
+						fmt.Fprintln(stdout, result)
+						return 1
+					}
+				} else {
 					info, _ = os.Stat(cfg.Path)
-					log.Info("账号密码已明文保存到 ~/.szu_net/config.yaml")
+					log.Info("账号密码已明文保存到配置文件")
 				}
 			}
 			if result == srun.AlreadyOnline && cfg.Interval > 0 {
 				files.rotate(time.Now())
 				log.Debug(string(result))
-				if !reportedOnline {
+				if !reportedOnline && (!first || m.session.Username == "") {
 					fmt.Fprintln(stdout, result)
 				}
 				reportedOnline = true
 			} else {
 				results.Info(string(result))
-				fmt.Fprintln(stdout, result)
+				if result != srun.AlreadyOnline {
+					fmt.Fprintln(stdout, result)
+				}
 				reportedOnline = false
 			}
+		}
+		if first && !o.logout {
+			shown := false
+			if result != "" {
+				session := m.session
+				if cfg.Interval == 0 || result == srun.LoggedIn {
+					session, _ = m.client.Status(ctx)
+				}
+				if session.State == srun.Online && session.Username != "" {
+					panel(ctx, stdout, session, cfg, cfg.Interval > 0, "")
+					shown = true
+				}
+			}
+			if !shown && result == srun.AlreadyOnline && cfg.Interval == 0 {
+				fmt.Fprintln(stdout, result)
+			}
+			if worker, ok := stdout.(*startup); ok && cfg.Interval > 0 {
+				if result == "" {
+					fmt.Fprintln(stdout, "首轮检查未完成，将在后台重试")
+				}
+				if !shown && result != "" {
+					fmt.Fprintln(stdout, "后台监测已启动")
+				}
+				worker.finish(0)
+			}
+			first = false
 		}
 		if cfg.Interval == 0 {
 			return 0
 		}
 		changed := watcher.wait(ctx, cfg.Path, info, next)
 		if changed {
+			if stopping(path) {
+				return 0
+			}
 			updated, e := config.Load(cfg.Path, config.Overrides{})
+			if e != nil && errors.Is(e, config.ErrMissingCredentials) {
+				results.Info("凭据已清除，停止监测")
+				return 0
+			}
 			if e != nil {
+				results.Error("配置无法加载，停止监测", "原因", e)
 				fmt.Fprintln(stderr, "配置无法加载，停止监测", e)
 				return 2
+			}
+			if updated.Interval == 0 {
+				return 0
 			}
 			if e = level.UnmarshalText([]byte(updated.Level)); e != nil {
 				return 2
@@ -218,9 +355,30 @@ func run(ctx context.Context, args []string, newClient func(time.Duration) Clien
 }
 
 func fileChanged(path string, previous os.FileInfo) bool {
+	if stopping(path) {
+		return true
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return previous != nil || !os.IsNotExist(err)
 	}
 	return previous == nil || !os.SameFile(previous, info) || !previous.ModTime().Equal(info.ModTime()) || previous.Size() != info.Size()
+}
+
+func stopping(path string) bool {
+	info, err := os.Stat(path + ".stop")
+	return err == nil && info.IsDir()
+}
+func busy(path string) bool {
+	if resolved, e := filepath.EvalSymlinks(path); e == nil {
+		path = resolved
+	}
+	if _, e := os.Stat(path + ".lock"); os.IsNotExist(e) {
+		return false
+	}
+	f, e := acquire(path + ".lock")
+	if f != nil {
+		f.Close()
+	}
+	return e == nil && f == nil
 }

@@ -24,9 +24,10 @@ const (
 )
 
 type Session struct {
-	State            State
-	IP               string
-	username, domain string
+	State                            State
+	IP                               string
+	Username, domain                 string
+	Bytes, Seconds, Balance, Product string
 }
 
 var ErrIPChanged = errors.New("终端 IP 已变化，等待重新查询状态")
@@ -60,6 +61,8 @@ func (c *Client) Login(ctx context.Context, username, password, offlineIP string
 		// 只输出本地文案，门户返回的自由文本可能回显认证参数。
 		for _, code := range []string{reply["error"], reply["error_msg"]} {
 			switch code {
+			case "password_error", "username_error", "user_not_found", "user_password_error", "账号或密码错误", "用户名或密码错误", "密码错误":
+				return "", errors.New("账号或密码错误")
 			case "account_locked":
 				return "", errors.New("提交认证失败：账号已锁定")
 			case "user_must_modify_password":
@@ -91,7 +94,7 @@ func (c *Client) Status(ctx context.Context) (Session, error) {
 	}
 	// 依据深大 Portal.js，只认明确的离线错误码。
 	if reply["error"] == "ok" && strings.TrimSpace(reply["user_name"]) != "" {
-		return Session{State: Online, IP: ip, username: reply["user_name"], domain: reply["domain"]}, nil
+		return Session{State: Online, IP: ip, Bytes: reply["sum_bytes"], Seconds: reply["sum_seconds"], Balance: reply["user_balance"], Product: reply["products_name"], Username: reply["user_name"], domain: reply["domain"]}, nil
 	}
 	if reply["error"] == "not_online_error" && reply["user_name"] == "" {
 		return Session{State: Offline, IP: ip}, nil
@@ -108,14 +111,14 @@ func (c *Client) Logout(ctx context.Context, username string) (Result, error) {
 	if session.State == Offline {
 		return "已离线", nil
 	}
-	if session.State != Online || session.username == "" {
+	if session.State != Online || session.Username == "" {
 		return "", errors.New("状态未知，未提交注销")
 	}
-	account := session.username
+	account := session.Username
 	if session.domain != "" {
 		account += "@" + session.domain
 	}
-	if username != session.username && username != account {
+	if username != session.Username && username != account {
 		return "", errors.New("在线账号与配置不匹配，未提交注销")
 	}
 	ip, err := c.ip(ctx)
