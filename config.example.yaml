@@ -1,11 +1,21 @@
 username: "123456"
 password: "your_password"
 login:
-  # 删除 interval 可默认单次登录，临时单次登录用 -t 0m。
-  interval: 5m
+  # 未设置时每 10 分钟检查，正间隔至少 30 秒，0 仅登录一次。
+  interval: 10m
   timeout: 10s
-  # 从首次可重试失败起计时，0 表示禁用重试。
-  retry_timeout: 5m
+  # 最大退避间隔至少 1 秒，防止故障时频繁查询。0 自动取检查间隔的 90% 和 5 分钟中的较小值。
+  retry_timeout: 0
+network:
+  # 可增删 HTTPS 地址，至少保留一个。
+  urls:
+    - https://www.baidu.com
+    - https://cn.bing.com
+    - https://www.taobao.com
+  # 一轮内所有网站共用的超时预算。
+  timeout: 5s
+  # 默认只测 1 轮。按列表顺序检测，任一站点成功就停止。
+  attempts: 1
 log:
   level: info
-  max_days: 7
+  max_days: 7  # 显式指定保留 7 天。省略时 OpenWrt 默认 3 天，其他平台 7 天。

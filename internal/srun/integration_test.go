@@ -11,7 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
+
 	"time"
 
 	"szu-net/internal/cli"
@@ -54,22 +54,17 @@ func TestPortalFlow(t *testing.T) {
 						}
 						return
 					}
-					switch checks.Add(1) {
-					case 1:
-						fmt.Fprint(w, `callback({"error":"ok","user_name":"001"})`)
-					case 2:
+					if checks.Add(1) == 1 {
 						w.WriteHeader(503)
-					case 3:
+					} else {
 						fmt.Fprint(w, `callback({"error":"not_online_error"})`)
-					case 4:
-						cancel()
 					}
 				case "/cgi-bin/get_challenge":
 					challenges.Add(1)
 					fmt.Fprint(w, `callback({"error":"ok","challenge":"fixed"})`)
 				case "/cgi-bin/srun_portal":
 					submits.Add(1)
-					if mode == "watch" && checks.Load() != 3 {
+					if mode == "watch" && checks.Load() != 2 {
 						t.Error("未确认离线就登录")
 					}
 					if mode == "timeout" || mode == "cancel" {
@@ -81,6 +76,9 @@ func TestPortalFlow(t *testing.T) {
 						return
 					}
 					fmt.Fprint(w, `callback({"res":"ok"})`)
+					if mode == "watch" {
+						time.AfterFunc(200*time.Millisecond, cancel)
+					}
 				default:
 					t.Error(r.URL.Path)
 				}
@@ -90,9 +88,9 @@ func TestPortalFlow(t *testing.T) {
 			if err := os.WriteFile(file, []byte("username: '001'\npassword: fake\nlogin: {timeout: 500ms, retry_timeout: 5m}\nlog: {level: debug}"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			args := []string{"-c", file}
+			args := []string{"-c", file, "-t", "0"}
 			if mode == "watch" || mode == "switch" {
-				args = append([]string{"--interval", "1ms"}, args...)
+				args = []string{"-c", file, "--interval", "30s", "-r", "1s"}
 			}
 			var out, diag bytes.Buffer
 			code := cli.Run(ctx, args, func(d time.Duration) cli.Client { return srun.NewTestClient(srv.URL, d) }, &out, &diag)
@@ -113,7 +111,7 @@ func TestPortalFlow(t *testing.T) {
 			}
 			switch mode {
 			case "watch":
-				if code != 130 || checks.Load() != 4 || ips.Load() != 5 || !strings.Contains(out.String(), "登录成功") {
+				if code != 130 || checks.Load() != 2 || ips.Load() != 3 || !strings.Contains(out.String(), "登录成功") {
 					t.Fatal(code, checks.Load(), ips.Load(), out.String())
 				}
 			case "timeout", "cancel":
@@ -189,7 +187,7 @@ func TestLogout(t *testing.T) {
 			}))
 			defer srv.Close()
 			file := filepath.Join(t.TempDir(), "config.yaml")
-			if err := os.WriteFile(file, []byte("username: 001\npassword: fake\nlogin: {timeout: 500ms, retry_timeout: 5m, interval: 1ms}"), 0600); err != nil {
+			if err := os.WriteFile(file, []byte("username: 001\npassword: fake\nlogin: {timeout: 500ms, retry_timeout: 5m, interval: 30s}"), 0600); err != nil {
 				t.Fatal(err)
 			}
 			var out, diag bytes.Buffer
@@ -205,7 +203,7 @@ func TestLogout(t *testing.T) {
 	}
 }
 
-// 内存 HTTP 传输让虚拟时钟跳过 90 秒退避，仍由真实客户端生成请求和解析响应。
+// 使用内存 HTTP 传输，仍由真实客户端生成请求和解析响应。
 type localTransport struct{ http.Handler }
 
 func (tr localTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -219,43 +217,45 @@ func TestChallengeRetry(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(path, []byte("username: '001'\npassword: fake\nlogin: {retry_timeout: 5m}"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte("username: '001'\npassword: fake\nlogin: {retry_timeout: 1s}"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	synctest.Test(t, func(t *testing.T) {
-		var ips, checks, challenges, submits int
-		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case "/srun_portal_success":
-				ips++
-				fmt.Fprint(w, `ip:"192.0.2.1"`)
-			case "/cgi-bin/rad_user_info":
-				checks++
-				fmt.Fprint(w, `callback({"error":"not_online_error"})`)
-			case "/cgi-bin/get_challenge":
-				challenges++
-				if ips != checks+challenges {
-					t.Error("重试前未重新获取 IP")
-				}
-				if challenges <= 2 {
-					w.WriteHeader(503)
-					return
-				}
-				fmt.Fprint(w, `callback({"error":"ok","challenge":"fixed"})`)
-			case "/cgi-bin/srun_portal":
-				submits++
-				fmt.Fprint(w, `callback({"res":"ok"})`)
-			default:
-				t.Error(r.URL.Path)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var ips, checks, challenges, submits int
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/srun_portal_success":
+			ips++
+			fmt.Fprint(w, `ip:"192.0.2.1"`)
+		case "/cgi-bin/rad_user_info":
+			checks++
+			fmt.Fprint(w, `callback({"error":"not_online_error"})`)
+		case "/cgi-bin/get_challenge":
+			challenges++
+			if ips != checks+challenges {
+				t.Error("重试前未重新获取 IP")
 			}
-		})
-		start := time.Now()
-		var out, diag bytes.Buffer
-		code := cli.Run(context.Background(), []string{"-c", path}, func(d time.Duration) cli.Client {
-			return srun.NewTransportClient(localTransport{handler}, d)
-		}, &out, &diag)
-		if code != 0 || ips != 3 || checks != 0 || challenges != 3 || submits != 1 || time.Since(start) != 90*time.Second {
-			t.Fatal(code, ips, challenges, submits, time.Since(start), diag.String())
+			if challenges <= 2 {
+				w.WriteHeader(503)
+				return
+			}
+			fmt.Fprint(w, `callback({"error":"ok","challenge":"fixed"})`)
+		case "/cgi-bin/srun_portal":
+			submits++
+			cancel()
+			fmt.Fprint(w, `callback({"res":"ok"})`)
+		default:
+			t.Error(r.URL.Path)
 		}
 	})
+	start := time.Now()
+	var out, diag bytes.Buffer
+
+	code := cli.Run(ctx, []string{"-c", path}, func(d time.Duration) cli.Client {
+		return srun.NewTransportClient(localTransport{handler}, d)
+	}, &out, &diag)
+	if code != 130 || ips != 6 || checks != 3 || challenges != 3 || submits != 1 || time.Since(start) < 2*time.Second {
+		t.Fatal(code, ips, challenges, submits, time.Since(start), diag.String())
+	}
 }

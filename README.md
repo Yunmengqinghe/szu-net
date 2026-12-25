@@ -1,102 +1,76 @@
 # szu-net
 
-深圳大学教学区校园网命令行工具。只需下载对应平台的构建包，用 `-u` 和 `-p` 登录一次，账号密码就会自动保存，之后一条命令即可登录。
+深圳大学教学区校园网登录工具，支持掉线重连和开机自启动。
 
-## 快速开始
+## 下载
 
-### 1. 下载构建包
-
-在本仓库的 **Releases** 页面下载对应系统的 ZIP 压缩包，解压到主目录（Linux、OpenWrt 为 `~`，Windows 为 `%USERPROFILE%`）即可（包内文件都在顶层，没有多余父目录，含可执行文件、`config.example.yaml` 和本说明）。
+从 [Releases](https://github.com/Yunmengqinghe/szu-net/releases) 下载对应平台的压缩包，解压后在该目录打开终端。每个版本也提供源码包 `Source code (zip)` 和 `Source code (tar.gz)`。
 
 | 系统                 | 下载文件                    | 可执行文件    |
 | -------------------- | --------------------------- | ------------- |
 | Linux x86_64         | `szu-net-linux-amd64.zip`   | `szu-net`     |
 | OpenWrt ARM64 路由器 | `szu-net-openwrt-arm64.zip` | `szu-net`     |
-| macOS Apple 芯片     | `szu-net-darwin-arm64.zip`  | `szu-net`     |
+| macOS Apple 芯片     | `szu-net-macos-arm64.zip`   | `szu-net`     |
 | Windows x64          | `szu-net-windows-amd64.zip` | `szu-net.exe` |
 
-### 2. 登录一次，自动保存账号
+## 登录
 
-**Linux / macOS / OpenWrt**
-
-登录成功后账号密码会保存到 `~/.szu_net/config.yaml`，以后直接运行 `./szu-net` 就能登录。
+Linux、macOS 和 OpenWrt
 
 ```sh
 chmod +x ./szu-net
 ./szu-net -u 你的卡号 -p 你的密码
 ```
 
-**Windows PowerShell**
-
-登录成功后账号密码会保存到 `%USERPROFILE%\.szu_net\config.yaml`，以后直接运行 `.\szu-net.exe` 就能登录。
+Windows PowerShell
 
 ```powershell
 .\szu-net.exe -u 你的卡号 -p 你的密码
 ```
 
-## 推荐：用 crontab 定时登录
+首次登录成功后，直接运行 `./szu-net` 即可。Windows 下换成 `.\szu-net.exe`。账号密码明文保存在用户主目录的 `.szu_net/config.yaml`，请勿分享。
 
-如果设备（尤其是 OpenWrt 路由器）长期在线，建议交给系统计划任务定时登录，无需让程序常驻。
+默认每 10 分钟检查一次。掉线时自动登录。如果校园网显示在线，程序会依次访问百度、国内必应和淘宝。任一网站可用就停止检测，全部失败才注销重连。
 
-把解压得到的 `szu-net` 放到主目录 `~`（OpenWrt 下为 `/root`），然后执行：
+## 常用命令
+
+| 用途 | 命令 |
+| --- | --- |
+| 每 5 分钟检查一次 | `./szu-net -t 5m` |
+| 关闭定时检查，只登录一次 | `./szu-net -t 0` |
+| 恢复默认间隔 | `./szu-net -t 10m` |
+| 更新密码 | `./szu-net -p 新密码` |
+| 清除本地账号密码 | `./szu-net --clear-credentials` |
+| 注销校园网 | `./szu-net -l` |
+| 查看全部参数 | `./szu-net -h` |
+
+设置会自动保存，运行中的程序会重新加载。按 **Ctrl+C** 可停止前台监测，当前连接会保留。注销前请先停止监测。
+
+## 后台运行
+
+将程序放在固定位置，首次登录成功后按 Ctrl+C，再执行第一条命令。
 
 ```sh
-crontab -e
+./szu-net --autostart enable   # 立即后台运行并开启自启动
+./szu-net --autostart status   # 查看状态
+./szu-net --autostart disable  # 停止后台服务并关闭自启动
 ```
 
-在打开的编辑器中添加一行：
+OpenWrt 随设备开机启动，Linux、macOS 和 Windows 默认随用户登录启动。已设置 `-t 0` 时，自启动也只登录一次。
 
-```cron
-*/10 * * * * ~/szu-net
-```
-
-保存退出后启用并重启 cron 服务：
+## 自定义外网检测
 
 ```sh
-/etc/init.d/cron enable
-/etc/init.d/cron restart
+./szu-net --network-urls 'https://www.baidu.com,https://cn.bing.com'
+./szu-net --network-urls default  # 恢复默认网站
 ```
 
-## 附加功能
-
-除 `-u`、`-p` 完成首次登录外，其余均为可选功能。以下示例 Windows 用户将 `./szu-net` 换成 `.\szu-net.exe`。
-
-| 用途                                                          | 命令                         |
-| ------------------------------------------------------------- | ---------------------------- |
-| 定时检查，掉线后自动重连（程序常驻，适合 systemd、screen 等） | `./szu-net -t 5m`            |
-| 临时只登录一次，不读取配置中的间隔                            | `./szu-net -t 0m`            |
-| 指定配置文件路径                                              | `./szu-net -c ./config.yaml` |
-| 注销当前登录                                                  | `./szu-net -l`               |
-| 单次请求超时                                                  | `./szu-net -T 10s`           |
-| 单轮最大重试时长                                              | `./szu-net -r 5m`            |
-| 查看全部参数                                                  | `./szu-net -h`               |
-
-按 **Ctrl+C** 停止常驻检查，当前连接会保留。注销前请先停止定时检查，避免重新登录。
-
-### 配置文件
-
-首次登录自动生成的配置只保存账号密码，等价于单次登录。需要更多选项时，可复制 `config.example.yaml` 为 `config.yaml` 后编辑：
-
-```yaml
-username: "123456"        # 校园卡账号，默认六位，保留引号
-password: "your_password" # 密码，保留引号
-login:
-  interval: 5m            # 定时检查间隔，如 5m；删除该项则默认单次登录
-  timeout: 10s            # 单次请求超时，默认 10s
-  retry_timeout: 5m       # 从首次可重试失败起的最长重试时间，0 表示禁用重试
-log:
-  level: info             # debug、info、warn、error
-  max_days: 7             # 日志保留天数
-```
-
-使用 `-t` 等参数时，命令行值会覆盖配置文件中的对应项。配置文件里密码是明文存的，注意别分享出去。
+可以设置一个或多个 HTTPS 地址。默认只测 1 轮，整轮共用 5 秒。其他设置见 [配置示例](config.example.yaml)。
 
 ## 从源码构建
 
-安装 Go 1.25 或更高版本，在仓库根目录运行 `go build -o dist/szu-net .`。架构说明见 `docx/architecture.md`。
+使用 Go 1.25 或更高版本，在仓库根目录运行 `go build -o dist/szu-net .`。另见[设计与用例](docx/architecture.md)。
 
 ## 来源与许可
 
-本项目基于 [nnothing1/szu-srun-login](https://github.com/nnothing1/szu-srun-login)（AGPL-3.0）修改，原项目的登录编码参考了 [BitSrunLoginGo](https://github.com/Mmx233/BitSrunLoginGo)（AGPL-3.0）。
-
-2026-12-24 更名为 szu-net，重构命令行工具，增加配置文件、在线状态检查、掉线重连和注销功能。修改版继续采用 [GNU AGPL v3](LICENSE)。
+本项目基于 [nnothing1/szu-srun-login](https://github.com/nnothing1/szu-srun-login) 修改（2026-12-24），遵循 [AGPL-3.0](LICENSE) 协议。

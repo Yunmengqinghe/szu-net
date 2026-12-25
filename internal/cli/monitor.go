@@ -3,8 +3,8 @@ package cli
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
+	"os"
 	"time"
 
 	"szu-net/internal/config"
@@ -12,116 +12,109 @@ import (
 )
 
 type monitor struct {
-	cfg    config.Config
-	client Client
-	log    *slog.Logger
-	// 跨轮保留最近三次登录的开始时间，状态查询不占用次数。
-	starts [3]time.Time
+	window  *os.File
+	changed func() bool
+	cfg     config.Config
+	client  Client
+	log     *slog.Logger
+	probe   func(context.Context, config.Config) bool
+	starts  [4]time.Time
+	delay   time.Duration
 }
 
-func (m *monitor) round(parent context.Context) (srun.Result, error) {
-	ctx := parent
-	var offlineIP string
-	var lastErr error
-	delay := 30 * time.Second
-	for attempt := 0; ctx.Err() == nil; {
-		// 单次登录直接认证。定时模式每次尝试前都要确认同一终端仍离线。
-		if m.cfg.Interval > 0 {
-			session, err := m.client.Status(ctx)
-			if ctx.Err() != nil {
-				break
-			}
-			if err != nil || (session.State != srun.Online && session.State != srun.Offline) || session.IP == "" {
-				if err == nil {
-					err = errors.New("门户状态未知")
-				}
-				m.log.Warn("状态未知，等待复查", "原因", err)
-				return "", nil
-			}
-			if session.State == srun.Online {
-				return srun.AlreadyOnline, nil
-			}
+// 登录和注销共享窗口。限频结束后重新确认当前终端状态。
+func (m *monitor) reserve() (time.Duration, error) {
+	if d := time.Until(m.starts[0].Add(time.Minute)); d > 0 {
+		return d, nil
+	}
+	copy(m.starts[:], m.starts[1:])
+	m.starts[3] = time.Now()
+	if m.window != nil {
+		return 0, m.saveWindow()
+	}
+	return 0, nil
+}
 
-			if offlineIP != "" && offlineIP != session.IP {
-				return m.changedIP()
-			}
-			offlineIP = session.IP
-		}
+func (m *monitor) retry(err error) (srun.Result, time.Duration, error) {
+	limit := m.cfg.BackoffCap()
+	if m.delay == 0 {
+		m.delay = min(20*time.Second, limit)
+	} else if m.delay >= limit/2 {
+		m.delay = limit
+	} else {
+		m.delay *= 2
+	}
+	m.log.Warn("网络异常，等待复查", "原因", err, "等待", m.delay)
+	return "", m.delay, nil
+}
 
-		if remaining := time.Until(m.starts[0].Add(time.Minute)); remaining > 0 {
-			m.log.Info("一分钟内已尝试登录 3 次", "等待", remaining)
-			if !wait(ctx, remaining) {
-				break
-			}
-			continue
-		}
-		if attempt == 0 {
-			m.log.Info("开始登录")
-		}
-		copy(m.starts[:], m.starts[1:])
-		m.starts[len(m.starts)-1] = time.Now()
-		result, err := m.client.Login(ctx, m.cfg.Username, m.cfg.Password, offlineIP)
-		if errors.Is(err, srun.ErrIPChanged) {
-			return m.changedIP()
-		}
-		if err == nil && result != srun.LoggedIn && result != srun.AlreadyOnline {
-			return "", errors.New("未知登录结果")
-		}
-		if parent.Err() != nil {
-			return result, err
+// 返回下一轮前的等待时间。仅不可恢复的错误交给调用方退出。
+func (m *monitor) round(ctx context.Context) (srun.Result, time.Duration, error) {
+	c := m.cfg
+	session, err := m.client.Status(ctx)
+	if err != nil {
+		return m.retry(err)
+	}
+	if session.IP == "" || session.State != srun.Online && session.State != srun.Offline {
+		return m.retry(errors.New("门户状态未知"))
+	}
+	if session.State == srun.Online {
+		if m.probe(ctx, c) {
+			m.delay = 0
+			return srun.AlreadyOnline, c.Interval, nil
 		}
 		if ctx.Err() != nil {
-			var failure *srun.Failure
-			if errors.As(err, &failure) && failure.Submitted {
-				return "", &srun.Failure{Step: failure.Step, Reason: "达到重试时限", Temporary: true, Submitted: true}
+			return "", 0, ctx.Err()
+		}
+		if m.changed != nil && m.changed() {
+			return "", 0, nil
+		}
+		if d, e := m.reserve(); d > 0 || e != nil {
+			return "", d, e
+		}
+		m.log.Warn("外网持续不可达，尝试注销当前终端")
+		if _, err = m.client.Logout(ctx, c.Username); err != nil {
+			if ctx.Err() != nil {
+				return "", 0, err
 			}
-			break
+			return m.retry(err)
 		}
-		if !srun.Retryable(err) || m.cfg.RetryTimeout == 0 {
-			return result, err
-		}
-		lastErr = err
-		if attempt == 0 {
-			// 时限从首次可重试失败开始，覆盖退避、限频、复查和后续请求。
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(parent, m.cfg.RetryTimeout)
-			defer cancel()
-		}
-		attempt++
-		deadline, _ := ctx.Deadline()
-		if time.Until(deadline) <= delay {
-			m.log.Warn("剩余时间不足以再次重试，等待本轮时限")
-			<-ctx.Done()
-			break
-		}
-		m.log.Warn("提交前请求失败，等待重试", "次数", attempt, "等待", delay)
-		if !wait(ctx, delay) {
-			break
-		}
-		delay = min(2*delay, 5*time.Minute)
+		// Logout 已复查离线。登录时仍核对原 IP，避免切换网络后误操作。
 	}
-	if parent.Err() != nil {
-		return "", parent.Err()
+	if ctx.Err() != nil {
+		return "", 0, ctx.Err()
 	}
-	return "", fmt.Errorf("达到重试时限：%w", lastErr)
+	if m.changed != nil && m.changed() {
+		return "", 0, nil
+	}
+	if d, e := m.reserve(); d > 0 || e != nil {
+		return "", d, e
+	}
+	result, err := m.client.Login(ctx, c.Username, c.Password, session.IP)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", 0, err
+		}
+		var failure *srun.Failure
+		if errors.Is(err, srun.ErrIPChanged) || errors.As(err, &failure) && failure.Temporary {
+			return m.retry(err)
+		}
+		return "", 0, err
+	}
+	if result != srun.LoggedIn && result != srun.AlreadyOnline {
+		return "", 0, errors.New("未知登录结果")
+	}
+	m.delay = 0
+	return result, c.Interval, nil
 }
 
-func (m *monitor) changedIP() (srun.Result, error) {
-	if m.cfg.Interval == 0 {
-		return "", errors.New("终端 IP 已变化，未登录")
-	}
-	m.log.Warn(srun.ErrIPChanged.Error())
-	return "", nil
-}
-
-// 每轮结束后才计时，避免慢请求导致连续触发。
 func wait(ctx context.Context, d time.Duration) bool {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
+	t := time.NewTimer(d)
+	defer t.Stop()
 	select {
 	case <-ctx.Done():
 		return false
-	case <-timer.C:
+	case <-t.C:
 		return ctx.Err() == nil
 	}
 }

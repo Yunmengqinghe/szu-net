@@ -28,6 +28,7 @@ type Client struct {
 func New(timeout time.Duration) *Client {
 	// 登录使用 GET。禁止重定向及复用旧连接时的自动重放。
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxResponseHeaderBytes = 64 << 10
 	transport.DisableKeepAlives = true
 	transport.Protocols = new(http.Protocols)
 	transport.Protocols.SetHTTP1(true)

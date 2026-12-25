@@ -28,6 +28,12 @@ jobs:
       - run: go test ./...
       - if: runner.os == 'Linux'
         run: go test -race ./...
+      - name: Check long-running monitor resources
+        if: runner.os == 'Linux'
+        env:
+          GOMAXPROCS: '2'
+          SZU_SOAK: background
+        run: go test -count=1 -timeout 3m -v -run '^TestBackgroundLifecycle$' ./internal/cli
 
   package:
     needs: check
@@ -46,8 +52,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          for target in linux-amd64 windows-amd64 darwin-arm64 openwrt-arm64; do
+          for target in linux-amd64 windows-amd64 macos-arm64 openwrt-arm64; do
             export GOOS=${target%-*} GOARCH=${target#*-}
+            if [[ $GOOS == macos ]]; then GOOS=darwin; fi
             if [[ $GOOS == openwrt ]]; then GOOS=linux; fi
             bin=szu-net
             if [[ $GOOS == windows ]]; then bin+=.exe; fi
@@ -76,7 +83,7 @@ jobs:
           path: dist
       - name: Check complete release
         run: |
-          for target in linux-amd64 windows-amd64 darwin-arm64 openwrt-arm64; do
+          for target in linux-amd64 windows-amd64 macos-arm64 openwrt-arm64; do
             unzip -t "dist/szu-net-$target.zip"
           done
       - uses: softprops/action-gh-release@v2
@@ -84,7 +91,7 @@ jobs:
           files: |
             dist/szu-net-linux-amd64.zip
             dist/szu-net-windows-amd64.zip
-            dist/szu-net-darwin-arm64.zip
+            dist/szu-net-macos-arm64.zip
             dist/szu-net-openwrt-arm64.zip
           fail_on_unmatched_files: true
           generate_release_notes: true

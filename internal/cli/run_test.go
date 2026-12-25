@@ -13,6 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"szu-net/internal/config"
 	"szu-net/internal/srun"
 )
 
@@ -54,7 +55,7 @@ func TestNoRequests(t *testing.T) {
 		code int
 		want string
 	}{
-		{[]string{"-h", "-c", "missing"}, 0, "30m"},
+		{[]string{"-h", "-c", "missing"}, 0, "10m"},
 		{[]string{"-bad"}, 2, "bad"},
 		{[]string{"-u"}, 2, "-u"},
 		{[]string{"status"}, 2, "位置参数"},
@@ -63,7 +64,7 @@ func TestNoRequests(t *testing.T) {
 		{[]string{"logout"}, 2, "位置参数"},
 		{[]string{"-w"}, 2, "-w"},
 		{[]string{"--help"}, 0, "--retry-timeout"},
-		{[]string{"--config", path, "-T", "0"}, 2, "login.timeout"},
+		{[]string{"--config", path, "-T", "-1s"}, 2, "login.timeout"},
 		{[]string{"-c", path, "--retry-timeout=-1s"}, 2, "retry_timeout"},
 		{[]string{"-c", "missing"}, 2, "missing"},
 		{[]string{"-c="}, 2, "-c"},
@@ -81,45 +82,26 @@ func TestNoRequests(t *testing.T) {
 
 func execute(ctx context.Context, f fake, args ...string) (int, string, string) {
 	var out, diag bytes.Buffer
-	code := Run(ctx, args, func(timeout time.Duration) Client {
+	code := run(ctx, args, func(timeout time.Duration) Client {
 		if timeout != 10*time.Second {
 			panic("timeout")
 		}
 		return f
-	}, &out, &diag)
+	}, &out, &diag, nil, func(context.Context, config.Config) bool { return true })
 	return code, out.String(), diag.String()
 }
 
-func TestRetry(t *testing.T) {
-	path := configFile(t, "login: {retry_timeout: 5m}")
-	for _, tc := range []struct {
-		failures        int
-		submitted       bool
-		wantCalls, code int
-		elapsed         time.Duration
-	}{
-		{2, false, 3, 0, 90 * time.Second},
-		{9, false, 4, 1, 300 * time.Second},
-		{1, true, 1, 1, 0},
-	} {
-		synctest.Test(t, func(t *testing.T) {
-			calls := 0
-			start := time.Now()
-			f := fake{login: func(context.Context) (srun.Result, error) {
-				calls++
-				if calls <= tc.failures {
-					return "", &srun.Failure{Step: "challenge", Reason: "HTTP 503", Temporary: true, Submitted: tc.submitted}
-				}
-				return srun.LoggedIn, nil
-			}}
-			code, out, diag := execute(context.Background(), f, "-c", path)
-			if calls != tc.wantCalls || time.Since(start) != tc.elapsed || code != tc.code || code == 0 && !strings.Contains(out, "登录成功") || code == 1 && strings.Count(diag, "503") != 1 {
-				t.Fatal(calls, code, out, diag)
-			}
-		})
+func TestSingleFailure(t *testing.T) {
+	path := configFile(t, "login: {interval: 0, retry_timeout: 1m}")
+	calls := 0
+	f := fake{login: func(context.Context) (srun.Result, error) {
+		calls++
+		return "", &srun.Failure{Step: "challenge", Temporary: true}
+	}}
+	if code, _, _ := execute(t.Context(), f, "-c", path); code != 1 || calls != 1 {
+		t.Fatal(code, calls)
 	}
 }
-
 func TestPeriodicStatus(t *testing.T) {
 	path := configFile(t, "")
 	synctest.Test(t, func(t *testing.T) {
@@ -142,14 +124,14 @@ func TestPeriodicStatus(t *testing.T) {
 			return srun.AlreadyOnline, nil
 		}}
 		code, out, diag := execute(ctx, f, "--config", path, "-t", "5m")
-		if code != 130 || time.Since(start) != 15*time.Minute || logins != 1 || checks != 4 || !strings.Contains(diag, "WARN") || !strings.Contains(out, "已在线") {
+		if code != 130 || time.Since(start) != 10*time.Minute+20*time.Second || logins != 1 || checks != 4 || !strings.Contains(diag, "WARN") || !strings.Contains(out, "已在线") {
 			t.Fatal(checks, logins, code, out, diag)
 		}
 	})
 }
 
 func TestStopOnRejection(t *testing.T) {
-	for _, args := range [][]string{{"-t", "30m"}, {}} {
+	for _, args := range [][]string{{"-t", "30m"}, {"-t", "0"}} {
 		path := configFile(t, "login: {retry_timeout: 5m}")
 		calls := 0
 		f := fake{status: func(context.Context) (srun.State, error) { return srun.Offline, nil }, login: func(context.Context) (srun.Result, error) {
@@ -169,41 +151,23 @@ func TestStopOnRejection(t *testing.T) {
 }
 
 func TestIntervalAndCancel(t *testing.T) {
-	for _, retry := range []string{"0", "5m"} {
-		path := configFile(t, "login: {interval: 30m, retry_timeout: "+retry+"}")
-		synctest.Test(t, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			calls := 0
-			start := time.Now()
-			f := fake{login: func(context.Context) (srun.Result, error) {
-				calls++
-				if calls == 1 {
-					time.Sleep(2 * time.Minute)
-					if retry == "5m" {
-						time.AfterFunc(time.Millisecond, cancel)
-					}
-					return "", &srun.Failure{Step: "IP", Temporary: true}
-				}
-				if time.Since(start) != 32*time.Minute {
-					t.Fatal(time.Since(start))
-				}
-				time.AfterFunc(time.Second, cancel)
-				return srun.AlreadyOnline, nil
-			}}
-			code, _, diag := execute(ctx, f, "-c", path)
-			if code != 130 || retry == "5m" && calls != 1 || retry == "0" && calls != 2 {
-				t.Fatal(calls, code, diag)
-			}
-		})
-	}
+	path := configFile(t, "")
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		calls := 0
+		f := fake{login: func(context.Context) (srun.Result, error) { calls++; return "", &srun.Failure{Temporary: true} }}
+		code, _, _ := execute(ctx, f, "-c", path)
+		if code != 130 || calls != 1 {
+			t.Fatal(code, calls)
+		}
+	})
 }
-
 func TestLevels(t *testing.T) {
 	for _, level := range []string{"debug", "info", "warn", "error"} {
 		path := configFile(t, "log: {level: "+level+"}")
 		f := fake{login: func(context.Context) (srun.Result, error) { return srun.LoggedIn, nil }}
-		code, out, diag := execute(context.Background(), f, "-c", path)
+		code, out, diag := execute(context.Background(), f, "-c", path, "-t", "0")
 		if code != 0 || !strings.Contains(out, "登录成功") || strings.Contains(diag, "fake") || strings.Contains(diag, "DEBUG") != (level == "debug") || strings.Contains(diag, "INFO") != (level == "info" || level == "debug") {
 			t.Fatal(code, out, diag)
 		}
@@ -211,20 +175,22 @@ func TestLevels(t *testing.T) {
 }
 
 func TestUnrecognizedState(t *testing.T) {
-	path := configFile(t, "")
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	calls := 0
-	f := fake{status: func(context.Context) (srun.State, error) {
-		calls++
-		if calls == 2 {
-			cancel()
+	synctest.Test(t, func(t *testing.T) {
+		path := configFile(t, "")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		calls := 0
+		f := fake{status: func(context.Context) (srun.State, error) {
+			calls++
+			if calls == 2 {
+				cancel()
+			}
+			return srun.State(99), nil
+		}, login: func(context.Context) (srun.Result, error) { t.Fatal("未知状态不应登录"); return "", nil }}
+		if code, _, _ := execute(ctx, f, "-c", path, "--interval=30s"); code != 130 {
+			t.Fatal(code)
 		}
-		return srun.State(99), nil
-	}, login: func(context.Context) (srun.Result, error) { t.Fatal("未知状态不应登录"); return "", nil }}
-	if code, _, _ := execute(ctx, f, "-c", path, "--interval=1ms"); code != 130 {
-		t.Fatal(code)
-	}
+	})
 }
 
 func (f fake) Logout(context.Context, string) (srun.Result, error) {
@@ -232,7 +198,7 @@ func (f fake) Logout(context.Context, string) (srun.Result, error) {
 }
 
 func TestBackoffCapAndReset(t *testing.T) {
-	path := configFile(t, "login: {retry_timeout: 20m, interval: 10m}")
+	path := configFile(t, "login: {retry_timeout: 0, interval: 10m}")
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -250,8 +216,8 @@ func TestBackoffCapAndReset(t *testing.T) {
 				return "", &srun.Failure{Step: "IP", Temporary: true}
 			}}
 		code, _, _ := execute(ctx, f, "-c", path)
-		// 秒数从首次尝试开始计算。第七次成功，下一轮从 30 秒重新退避。
-		want := []int64{0, 30, 90, 210, 450, 750, 1050, 1650, 1680}
+		// 秒数从首次尝试开始计算。第七次成功，下一轮从 20 秒重新退避。
+		want := []int64{0, 20, 60, 140, 300, 600, 900, 1500, 1520}
 		if code != 130 || !slices.Equal(starts, want) {
 			t.Fatal(code, starts)
 		}
@@ -259,28 +225,25 @@ func TestBackoffCapAndReset(t *testing.T) {
 }
 
 func TestRollingLimit(t *testing.T) {
-	path := configFile(t, "login: {interval: 1s}")
-	for _, args := range [][]string{{}, {"--interval=1s"}} {
-		synctest.Test(t, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-			defer cancel()
-			start := time.Now()
-			var starts []int64
-			f := fake{status: func(context.Context) (srun.State, error) { return srun.Offline, nil }, login: func(context.Context) (srun.Result, error) {
-				starts = append(starts, int64(time.Since(start)/time.Second))
-				if len(starts) > 6 {
-					t.Fatal("限频失效", starts)
-				}
-				return srun.LoggedIn, nil
-			}}
-			code, _, _ := execute(ctx, f, append(args, "-c", path)...)
-			if code != 130 || !slices.Equal(starts, []int64{0, 1, 2, 60, 61, 62}) || time.Since(start) != 90*time.Second {
-				t.Fatal(code, starts)
+	synctest.Test(t, func(t *testing.T) {
+		m := monitor{}
+		for range 4 {
+			if d, _ := m.reserve(); d != 0 {
+				t.Fatal("过早限频")
 			}
-		})
-	}
+			time.Sleep(time.Second)
+		}
+		if d, _ := m.reserve(); d != 56*time.Second {
+			t.Fatal(d)
+		}
+		time.Sleep(56 * time.Second)
+		first, _ := m.reserve()
+		second, _ := m.reserve()
+		if first != 0 || second != time.Second {
+			t.Fatal("窗口没有滚动")
+		}
+	})
 }
-
 func TestRecoverDuringBackoff(t *testing.T) {
 	path := configFile(t, "login: {retry_timeout: 5m}")
 	synctest.Test(t, func(t *testing.T) {
@@ -333,7 +296,7 @@ func TestSingleLoginAndAliases(t *testing.T) {
 		return srun.Unknown, nil
 	}, login: func(context.Context) (srun.Result, error) { calls++; return srun.LoggedIn, nil }}
 	var out, diag bytes.Buffer
-	code := Run(context.Background(), []string{"--config=" + path, "--username=other", "-u", "001", "--password", "fake", "-T", "2s", "--timeout=4s", "-r", "0"}, func(d time.Duration) Client {
+	code := Run(context.Background(), []string{"--config=" + path, "-t", "0", "--username=other", "-u", "001", "--password", "fake", "-T", "2s", "--timeout=4s", "-r", "0"}, func(d time.Duration) Client {
 		if d != 4*time.Second {
 			t.Fatal(d)
 		}
@@ -344,29 +307,8 @@ func TestSingleLoginAndAliases(t *testing.T) {
 	}
 }
 
-func TestRetryDeadline(t *testing.T) {
-	path := configFile(t, "")
-	synctest.Test(t, func(t *testing.T) {
-		start := time.Now()
-		calls := 0
-		f := fake{login: func(ctx context.Context) (srun.Result, error) {
-			calls++
-			if calls == 2 {
-				<-ctx.Done()
-			}
-			return "", &srun.Failure{Step: "IP", Temporary: true}
-		}}
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
-		code, _, diag := execute(ctx, f, "-c", path, "--retry-timeout=35s")
-		if code != 1 || calls != 2 || time.Since(start) != 35*time.Second || !strings.Contains(diag, "重试时限") {
-			t.Fatal(code, calls, diag)
-		}
-	})
-}
-
 func TestDailyLogs(t *testing.T) {
-	path := configFile(t, "log: {max_days: 2}")
+	path := configFile(t, "log: {max_days: 2, level: debug}")
 	dir := filepath.Join(filepath.Dir(path), ".szu_net", "logs")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -413,7 +355,7 @@ func TestFileLogAppendAndPrivacy(t *testing.T) {
 	f := fake{login: func(context.Context) (srun.Result, error) { return srun.LoggedIn, nil }}
 	dir := filepath.Join(filepath.Dir(path), ".szu_net", "logs")
 	for range 2 {
-		if code, _, diag := execute(context.Background(), f, "-c", path); code != 0 {
+		if code, _, diag := execute(context.Background(), f, "-c", path, "-t", "0"); code != 0 {
 			t.Fatal(code, diag)
 		}
 	}
@@ -456,56 +398,35 @@ func TestLogFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := fake{login: func(context.Context) (srun.Result, error) { return srun.AlreadyOnline, nil }}
-	code, out, diag := execute(context.Background(), f, "--config", path)
+	code, out, diag := execute(context.Background(), f, "--config", path, "-t", "0")
 	if code != 0 || !strings.Contains(diag, "仅输出到终端") || !strings.Contains(out, "已在线") {
 		t.Fatal(code, out, diag)
 	}
 }
 
-func TestUnknownDoesNotTriggerRetry(t *testing.T) {
-	path := configFile(t, "login: {interval: 5m, retry_timeout: 5m}")
+func TestStatusFailureBackoff(t *testing.T) {
+	path := configFile(t, "login: {interval: 30s}")
 	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
 		defer cancel()
-		checks := 0
+		start := time.Now()
+		var checks []int64
 		f := fake{status: func(context.Context) (srun.State, error) {
-			checks++
-			return srun.Unknown, &srun.Failure{Step: "查询状态", Temporary: true}
+			checks = append(checks, int64(time.Since(start)/time.Second))
+			return srun.Unknown, errors.New("查询失败")
 		}}
 		code, _, _ := execute(ctx, f, "-c", path)
-		if code != 130 || checks != 1 {
+		if code != 130 || !slices.Equal(checks, []int64{0, 20, 47, 74}) {
 			t.Fatal(code, checks)
 		}
 	})
 }
-
-func TestPeriodicRetryExpiry(t *testing.T) {
-	path := configFile(t, "login: {interval: 30m, retry_timeout: 5m}")
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 36*time.Minute)
-		defer cancel()
-		start := time.Now()
-		var starts []int64
-		f := fake{login: func(context.Context) (srun.Result, error) {
-			starts = append(starts, int64(time.Since(start)/time.Second))
-			if len(starts) == 5 {
-				cancel()
-			}
-			return "", &srun.Failure{Step: "IP", Temporary: true}
-		}}
-		code, _, diag := execute(ctx, f, "-c", path)
-		if code != 130 || !slices.Equal(starts, []int64{0, 30, 90, 210, 2100}) || !strings.Contains(diag, "达到重试时限") {
-			t.Fatal(code, starts, diag)
-		}
-	})
-}
-
 func TestFirstLoginSavesOnlyConfirmedCredentials(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	path := filepath.Join(home, ".szu_net", "config.yaml")
-	args := []string{"--username", "001", "-p", "fake", "-r", "5m"}
+	args := []string{"-t", "0", "--username", "001", "-p", "fake", "-r", "5m"}
 	for _, f := range []fake{
 		{login: func(context.Context) (srun.Result, error) { return srun.AlreadyOnline, nil }},
 		{login: func(context.Context) (srun.Result, error) { return "", errors.New("拒绝") }},
@@ -528,15 +449,15 @@ func TestFirstLoginSavesOnlyConfirmedCredentials(t *testing.T) {
 		t.Fatal(info.Mode())
 	}
 	data, err := os.ReadFile(path)
-	if err != nil || strings.Contains(string(data), "retry") {
-		t.Fatal("临时参数被保存", err)
+	if err != nil || !strings.Contains(string(data), "retry_timeout: 5m") {
+		t.Fatal("未保存重试时长", err)
 	}
 	if code, _, diag := execute(context.Background(), success); code != 0 {
 		t.Fatal(code, diag)
 	}
 }
 
-func TestFirstLoginNeverOverwrites(t *testing.T) {
+func TestFirstLoginRaceAndExplicitUpdate(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
@@ -551,8 +472,14 @@ func TestFirstLoginNeverOverwrites(t *testing.T) {
 			}
 			return srun.LoggedIn, nil
 		}}
-		code, _, _ := execute(context.Background(), f, "-u", "001", "-p", "fake")
-		if got, err := os.ReadFile(path); code != 0 || err != nil || string(got) != existing {
+		code, _, _ := execute(context.Background(), f, "-u", "001", "-p", "fake", "-t", "0")
+		got, err := os.ReadFile(path)
+		if !late {
+			cfg, loadErr := config.Load(path, config.Overrides{})
+			if loadErr != nil || cfg.Username != "001" || cfg.Password != "fake" || !strings.Contains(string(got), "留下这行") {
+				t.Fatal("账号密码更新失败", loadErr)
+			}
+		} else if code != 0 || err != nil || string(got) != existing {
 			t.Fatal("已有配置发生变化", code, err)
 		}
 	}
@@ -568,8 +495,35 @@ func TestInitialSaveFailureStillReportsLogin(t *testing.T) {
 		}
 		return srun.LoggedIn, nil
 	}}
-	code, out, diag := execute(context.Background(), f, "-u", "001", "-p", "fake")
+	code, out, diag := execute(context.Background(), f, "-u", "001", "-p", "fake", "-t", "0")
 	if code != 0 || !strings.Contains(out, "登录成功") || !strings.Contains(diag, "无法保存") || strings.Contains(diag, "fake") {
 		t.Fatal(code, out, diag)
+	}
+}
+
+func TestPersistAndResetSettings(t *testing.T) {
+	path := configFile(t, "login: {interval: 5m}")
+	success := fake{login: func(context.Context) (srun.Result, error) { return srun.LoggedIn, nil }}
+	run := func(args ...string) {
+		t.Helper()
+		code := Run(t.Context(), append([]string{"-c", path}, args...), func(time.Duration) Client { return success }, &bytes.Buffer{}, &bytes.Buffer{})
+		if code != 0 {
+			t.Fatalf("exit %d", code)
+		}
+	}
+	run("-t", "0m", "-T", "3s", "-r", "2m", "--log-level", "warn", "--log-max-days", "14")
+	c, err := config.Load(path, config.Overrides{})
+	if err != nil || c.Interval != 0 || c.Timeout != 3*time.Second || c.RetryTimeout != 2*time.Minute || c.Level != "warn" || c.MaxDays != 14 {
+		t.Fatal("未保存设置", err)
+	}
+	run("--clear-credentials")
+	data, err := os.ReadFile(path)
+	if err != nil || strings.Contains(string(data), "fake") || strings.Contains(string(data), "username") {
+		t.Fatal("未清除凭据", err)
+	}
+	run("-u", "001", "-p", "fake", "-T", "0", "-r", "0m", "--log-level", "default", "--log-max-days", "0")
+	c, err = config.Load(path, config.Overrides{})
+	if err != nil || c.Timeout != 10*time.Second || c.RetryTimeout != 0 || c.Level != "info" || c.MaxDays != 7 {
+		t.Fatal("未恢复默认值", err)
 	}
 }
