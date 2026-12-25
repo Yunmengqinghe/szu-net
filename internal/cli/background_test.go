@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -38,7 +39,7 @@ func demoFactory(time.Duration) Client                                    { retu
 
 func TestMain(m *testing.M) {
 	if len(os.Args) == 2 && os.Args[1] == "--internal-monitor" {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		code := Run(ctx, os.Args[1:], demoFactory, os.Stdout, os.Stderr)
 		cancel()
 		os.Exit(code)
@@ -47,14 +48,16 @@ func TestMain(m *testing.M) {
 }
 func TestDetachedLifecycle(t *testing.T) {
 	path := configFile(t, "")
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	// 子进程使用绝对路径启动。隔离系统命令，避免每次显示面板都查询宿主的计划任务。
+	t.Setenv("PATH", filepath.Dir(path))
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	call := func(want string, args ...string) {
 		t.Helper()
 		var out bytes.Buffer
 		code := Run(ctx, append([]string{"-c", path}, args...), demoFactory, &out, &out)
 		if code != 0 || !strings.Contains(out.String(), want) || strings.Contains(out.String(), "\x1b") || strings.Contains(out.String(), "后台监测已启动，间隔") {
-			t.Fatal(code, out.String())
+			t.Fatalf("期望 %q，退出码 %d，context=%v，输出 %q", want, code, ctx.Err(), out.String())
 		}
 	}
 	call("1.00 GB")
