@@ -189,7 +189,10 @@ func writeConfig(path string, data []byte, replace bool) (bool, error) {
 	}
 	if err := os.Link(tmp.Name(), path); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return false, nil
+			// 只有普通文件才可能是另一进程并发保存的配置。
+			if info, statErr := os.Lstat(path); statErr == nil && info.Mode().IsRegular() {
+				return false, nil
+			}
 		}
 		return false, err
 	}

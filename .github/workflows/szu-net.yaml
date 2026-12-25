@@ -3,6 +3,7 @@ name: Build and release szu-net
 on:
   pull_request:
   push:
+    branches: [refactor-cli]
     tags:
       - 'szu-net-v*'
 
@@ -12,20 +13,28 @@ permissions:
 jobs:
   check:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
       - run: go mod download
       - run: go vet ./...
-      - run: go test ./...
+      - name: Run tests
+        shell: bash
+        run: |
+          set -o pipefail
+          go test ./... | tee "$RUNNER_TEMP/go-test.log" || {
+            sed -nE 's/^[[:space:]]*--- FAIL: ([a-zA-Z0-9_]+).*/::error::Test failed: \1/p' "$RUNNER_TEMP/go-test.log"
+            exit 1
+          }
       - if: runner.os == 'Linux'
         run: go test -race ./...
       - name: Check long-running monitor resources
@@ -36,13 +45,14 @@ jobs:
         run: go test -count=1 -timeout 3m -v -run '^TestBackgroundLifecycle$' ./internal/cli
 
   package:
+    if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/szu-net-v')
     needs: check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
@@ -64,7 +74,7 @@ jobs:
             python3 -m zipfile -c "dist/szu-net-$target.zip" "$stage"/*
             unzip -t "dist/szu-net-$target.zip"
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: szu-net-packages
           path: dist/szu-net-*.zip
@@ -77,7 +87,7 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: szu-net-packages
           path: dist
@@ -86,7 +96,7 @@ jobs:
           for target in linux-amd64 windows-amd64 macos-arm64 openwrt-arm64; do
             unzip -t "dist/szu-net-$target.zip"
           done
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3.1.1
         with:
           files: |
             dist/szu-net-linux-amd64.zip

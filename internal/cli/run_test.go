@@ -490,7 +490,8 @@ func TestInitialSaveFailureStillReportsLogin(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	f := fake{login: func(context.Context) (srun.Result, error) {
-		if err := os.Rename(filepath.Join(home, ".szu_net"), filepath.Join(home, "moved")); err != nil {
+		// 认证期间目标路径被目录占用。Windows 不允许重命名含有打开锁文件的目录。
+		if err := os.Mkdir(filepath.Join(home, ".szu_net", "config.yaml"), 0700); err != nil {
 			t.Fatal(err)
 		}
 		return srun.LoggedIn, nil
