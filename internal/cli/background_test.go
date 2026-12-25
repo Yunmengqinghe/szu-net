@@ -95,3 +95,15 @@ func TestStatusPanel(t *testing.T) {
 		t.Fatal(w.String())
 	}
 }
+
+func TestRunningPanel(t *testing.T) {
+	configFile(t, "")
+	for _, color := range []bool{false, true} {
+		w := &startup{color: color}
+		panel(t.Context(), w, srun.Session{State: srun.Online, Product: "\x1b[92munsafe"}, config.Config{Interval: 15 * time.Minute}, true, "可用")
+		out := w.String()
+		if strings.Count(out, "监测状态") != 1 || !strings.Contains(out, "运行中") || !strings.Contains(out, "15 分钟") || strings.Contains(out, "unsafe") || strings.Contains(out, "\x1b[92m运行中\x1b[0m") != color {
+			t.Fatal(out)
+		}
+	}
+}

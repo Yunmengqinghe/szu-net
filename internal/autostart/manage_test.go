@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/xml"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -29,6 +30,9 @@ func TestDefinitions(t *testing.T) {
 				t.Fatal(body)
 			}
 		case "openwrt":
+			if !strings.Contains(body, "procd_open_instance main\n") {
+				t.Fatal(body)
+			}
 			if !strings.Contains(body, "'\\''") {
 				t.Fatal(body)
 			}
@@ -73,5 +77,37 @@ func TestLinuxLifecycle(t *testing.T) {
 		if !strings.Contains(out.String(), want) {
 			t.Fatal(want, out.String())
 		}
+	}
+}
+
+func TestOpenWrtEnable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires sh")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "szu-net")
+	// 模拟 procd：首次启动没有实例，重复启用时已有实例。
+	stub := `#!/bin/sh
+echo "$1" >> "$0.calls"
+case "$1" in
+  enable) exit 0 ;;
+  running) test -f "$0.active" ;;
+  start) touch "$0.active" ;;
+  restart) test -f "$0.active" ;;
+  *) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(script, []byte(stub), 0700); err != nil {
+		t.Fatal(err)
+	}
+	run := func(name string, args ...string) error { return exec.CommandContext(t.Context(), name, args...).Run() }
+	for range 2 {
+		if err := enableOpenWrt(t.Context(), script, run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, err := os.ReadFile(script + ".calls")
+	if err != nil || string(data) != "enable\nrunning\nstart\nenable\nrunning\nrestart\n" {
+		t.Fatal(string(data), err)
 	}
 }

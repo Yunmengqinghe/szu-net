@@ -55,6 +55,8 @@ func panel(ctx context.Context, w io.Writer, s srun.Session, c config.Config, ru
 		}
 		if label == "IP 地址 " {
 			value = paint("95", value)
+		} else if label == "监测状态" && running {
+			value = paint("92", value)
 		}
 		fmt.Fprintf(w, "%s    : %s\n", paint("1", label), value)
 	}
@@ -88,7 +90,7 @@ func panel(ctx context.Context, w io.Writer, s srun.Session, c config.Config, ru
 	line()
 	state := "未运行"
 	if running {
-		state = paint("92", "运行中")
+		state = "运行中"
 	}
 	row("监测状态", state)
 	if c.Interval > 0 {

@@ -106,7 +106,7 @@ func Manage(ctx context.Context, action, path string, out io.Writer) error {
 				err = run("launchctl", "bootout", target+"/"+label)
 			}
 		case "openwrt":
-			if err = run(file, "disable"); err == nil {
+			if err = run(file, "disable"); err == nil && openWrtRunning(ctx, file) {
 				err = run(file, "stop")
 			}
 		}
@@ -151,11 +151,23 @@ func Manage(ctx context.Context, action, path string, out io.Writer) error {
 		}
 		return run("launchctl", "bootstrap", target, file)
 	default:
-		if err = run(file, "enable"); err != nil {
-			return err
-		}
+		return enableOpenWrt(ctx, file, run)
+	}
+}
+
+func enableOpenWrt(ctx context.Context, file string, run func(string, ...string) error) error {
+	if err := run(file, "enable"); err != nil {
+		return err
+	}
+	if openWrtRunning(ctx, file) {
 		return run(file, "restart")
 	}
+	return run(file, "start")
+}
+
+// 服务脚本存在或已启用时，procd 中仍可能没有运行中的实例。
+func openWrtRunning(ctx context.Context, file string) bool {
+	return exec.CommandContext(ctx, file, "running").Run() == nil
 }
 
 func installFile(path, body string, mode os.FileMode) error {
@@ -209,7 +221,7 @@ WantedBy=default.target
 START=99
 USE_PROCD=1
 start_service() {
- procd_open_instance
+ procd_open_instance main
  procd_set_param env HOME=%s
  procd_set_param command %s --internal-service -c %s
  procd_close_instance
