@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -11,9 +12,10 @@ import (
 
 // 监听父目录，既能发现原地编辑，也能发现临时文件替换。
 type configWatch struct {
-	events   <-chan fsnotify.Event
-	failures <-chan error
-	close    func() error
+	verifyPeriodically bool
+	events             <-chan fsnotify.Event
+	failures           <-chan error
+	close              func() error
 }
 
 func watchConfig(path string) *configWatch {
@@ -31,7 +33,8 @@ func watchConfig(path string) *configWatch {
 			return nil
 		}
 	}
-	return &configWatch{events: w.Events, failures: w.Errors, close: w.Close}
+	// Windows 上文件替换可能漏报，监听仍在运行时也定期核对文件。
+	return &configWatch{verifyPeriodically: runtime.GOOS == "windows", events: w.Events, failures: w.Errors, close: w.Close}
 }
 
 func (w *configWatch) stop() {
@@ -52,7 +55,7 @@ func (w *configWatch) wait(ctx context.Context, path string, previous os.FileInf
 	}
 	var poll <-chan time.Time
 	for {
-		if w.events == nil && poll == nil {
+		if (w.events == nil || w.verifyPeriodically) && poll == nil {
 			ticker := time.NewTicker(2 * time.Second)
 			defer ticker.Stop()
 			poll = ticker.C

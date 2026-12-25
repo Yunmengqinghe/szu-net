@@ -13,6 +13,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
+
 	"szu-net/internal/config"
 )
 
@@ -48,7 +50,7 @@ func TestConfigWatchReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	done := make(chan bool, 1)
 	go func() { done <- w.wait(ctx, path, before, time.Hour) }()
@@ -143,6 +145,28 @@ func TestProbeFallbackAndRetry(t *testing.T) {
 		want := []string{"HEAD a.test", "HEAD b.test", "HEAD a.test", "GET a.test"}
 		if !p.check(t.Context(), c) || time.Since(start) != 5*time.Second || !slices.Equal(calls, want) {
 			t.Fatal(calls, time.Since(start))
+		}
+	})
+}
+
+func TestWatchMissedReplacement(t *testing.T) {
+	path := configFile(t, "")
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		w := configWatch{events: make(chan fsnotify.Event), verifyPeriodically: true}
+		start := time.Now()
+		done := make(chan bool, 1)
+		go func() { done <- w.wait(t.Context(), path, before, time.Hour) }()
+		synctest.Wait()
+		interval := "5m"
+		if _, err := config.LoadAndSave(path, config.Overrides{Interval: &interval}); err != nil {
+			t.Fatal(err)
+		}
+		if !<-done || time.Since(start) != 2*time.Second {
+			t.Fatal("漏报后未及时发现配置替换", time.Since(start))
 		}
 	})
 }
