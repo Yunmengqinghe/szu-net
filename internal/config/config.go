@@ -251,7 +251,7 @@ func writeConfig(path string, data []byte, replace bool) (bool, error) {
 		return false, err
 	}
 	if replace {
-		err := os.Rename(tmp.Name(), path)
+		err := replaceConfig(tmp.Name(), path)
 		return err == nil, err
 	}
 	if err := os.Link(tmp.Name(), path); err != nil {
