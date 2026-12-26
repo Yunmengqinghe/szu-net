@@ -19,37 +19,62 @@ const (
 )
 
 type monitor struct {
-	health    connectivity
-	reconnect *slog.Logger
-	session   srun.Session
-	changed   func() bool
-	cfg       config.Config
-	client    Client
-	log       *slog.Logger
-	probe     func(context.Context, config.Config) bool
-	delay     time.Duration
-	paused    bool
+	health       connectivity
+	reconnect    *slog.Logger
+	session      srun.Session
+	changed      func() bool
+	cfg          config.Config
+	client       Client
+	log          *slog.Logger
+	probe        func(context.Context, config.Config) bool
+	delay        time.Duration
+	paused       bool
+	rejected     string
+	failures     int
+	cycleStart   time.Time
+	quickRetries int
+	lastSuccess  time.Time
+	lastIssue    string
 }
 
+func (m *monitor) suspended() bool { return m.paused || m.rejected != "" }
+
+func (m *monitor) resetFailures() {
+	m.delay, m.failures = 0, 0
+	m.cycleStart = time.Time{}
+	m.quickRetries = 0
+}
+
+// 每个检测周期最多提前复查五次。到期后重新从 20 秒开始，连续失败数保留到恢复。
 func (m *monitor) retry(log *slog.Logger, err error) (srun.Result, time.Duration, error) {
-	limit := m.cfg.BackoffCap()
-	if m.delay == 0 {
-		m.delay = min(20*time.Second, limit)
-	} else if m.delay >= limit/2 {
-		m.delay = limit
-	} else {
-		m.delay *= 2
+	now := time.Now()
+	if m.cycleStart.IsZero() || now.Sub(m.cycleStart) >= m.cfg.Interval {
+		m.cycleStart = now
+		m.quickRetries = 0
+	}
+	m.failures++
+	m.lastIssue = err.Error()
+	next := m.cfg.Interval - now.Sub(m.cycleStart)
+	m.delay = 0
+	if m.quickRetries < 5 {
+		delay := min(20*time.Second<<m.quickRetries, m.cfg.BackoffCap())
+		if delay < next {
+			m.delay = delay
+			next = delay
+			m.quickRetries++
+		}
 	}
 	if m.health != disconnected {
 		m.health = uncertain
 	}
-	log.Warn(err.Error() + "，" + durationText(m.delay) + "后复查")
-	return "", m.delay, nil
+	log.Warn(err.Error() + "，" + durationText(next) + "后复查")
+	return "", next, nil
 }
 
 // 返回下一轮前的等待时间。仅不可恢复的错误交给调用方退出。
 func (m *monitor) round(ctx context.Context) (srun.Result, time.Duration, error) {
 	c := m.cfg
+	ctx = srun.WithSubmissionGuard(ctx, m.changed)
 	session, err := m.client.Status(ctx)
 	m.session = session
 	if err != nil {
@@ -69,17 +94,18 @@ func (m *monitor) round(ctx context.Context) (srun.Result, time.Duration, error)
 				m.log.Info("当前已在线，外网连接正常")
 			}
 			m.health = reachable
-			m.delay = 0
+			m.resetFailures()
+			m.lastSuccess = time.Now()
 			return srun.AlreadyOnline, c.Interval, nil
 		}
 		if ctx.Err() != nil {
 			return "", 0, ctx.Err()
 		}
-		if m.paused && m.health != disconnected {
+		if m.suspended() && m.health != disconnected {
 			m.log.Warn("外网不可达，自动认证已暂停")
 		}
 		m.health = disconnected
-		if m.paused {
+		if m.suspended() {
 			return "", c.Interval, nil
 		}
 		if m.changed != nil && m.changed() {
@@ -91,6 +117,9 @@ func (m *monitor) round(ctx context.Context) (srun.Result, time.Duration, error)
 		if err != nil {
 			if ctx.Err() != nil {
 				return "", 0, err
+			}
+			if errors.Is(err, srun.ErrSubmissionStopped) {
+				return "", 0, nil
 			}
 			return m.retry(m.reconnect, err)
 		}
@@ -104,7 +133,7 @@ func (m *monitor) round(ctx context.Context) (srun.Result, time.Duration, error)
 	if ctx.Err() != nil {
 		return "", 0, ctx.Err()
 	}
-	if m.paused {
+	if m.suspended() {
 		return "", c.Interval, nil
 	}
 	if m.changed != nil && m.changed() {
@@ -117,11 +146,16 @@ func (m *monitor) round(ctx context.Context) (srun.Result, time.Duration, error)
 		if ctx.Err() != nil {
 			return "", 0, err
 		}
-		var failure *srun.Failure
-		if errors.Is(err, srun.ErrIPChanged) || errors.As(err, &failure) && failure.Temporary {
+		if errors.Is(err, srun.ErrSubmissionStopped) {
+			return "", 0, nil
+		}
+		if srun.RecheckAfterLogin(err) {
 			return m.retry(m.reconnect, err)
 		}
-		return "", 0, err
+		m.resetFailures()
+		m.rejected = err.Error()
+		m.reconnect.Error(m.rejected + "，暂停自动认证，等待更新账号或密码")
+		return "", c.Interval, nil
 	}
 	if result != srun.LoggedIn && result != srun.AlreadyOnline {
 		return "", 0, errors.New("未知登录结果")
@@ -131,7 +165,8 @@ func (m *monitor) round(ctx context.Context) (srun.Result, time.Duration, error)
 	} else {
 		m.reconnect.Info("门户确认已在线")
 	}
-	m.delay = 0
+	m.resetFailures()
+	m.lastSuccess = time.Now()
 	return result, c.Interval, nil
 }
 

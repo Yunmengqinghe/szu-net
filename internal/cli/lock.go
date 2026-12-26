@@ -44,7 +44,7 @@ func claimSession(ctx context.Context, path string, exclusive, single, stopOnly 
 		fmt.Fprintln(stdout, "已关闭定时监测，保留当前连接")
 		return nil, 0
 	}
-	if !single && stopping(path) {
+	if stopping(path) && !clearAbandonedStop(path) {
 		lock.Close()
 		fmt.Fprintln(stderr, "监测正在停止，请稍后再试")
 		return nil, 1
@@ -52,10 +52,29 @@ func claimSession(ctx context.Context, path string, exclusive, single, stopOnly 
 	return lock, 0
 }
 
+// 只有同时持有配置锁和接管锁，才能清除异常退出留下的空通知目录。
+func clearAbandonedStop(path string) bool {
+	guard, err := acquire(path + ".takeover.lock")
+	if err != nil || guard == nil {
+		return false
+	}
+	defer guard.Close()
+	err = os.Remove(path + ".stop")
+	return err == nil || os.IsNotExist(err)
+}
+
 // 取得配置锁后才撤销停止通知，防止退出与接管之间启动第二个实例。
 func stopAndLock(ctx context.Context, path string) (lock *os.File, err error) {
+	guard, err := acquire(path + ".takeover.lock")
+	if err != nil {
+		return nil, err
+	}
+	if guard == nil {
+		return nil, fmt.Errorf("已有进程正在接管监测")
+	}
+	defer guard.Close()
 	marker := path + ".stop"
-	if err = os.Mkdir(marker, 0700); err != nil {
+	if err = os.Mkdir(marker, 0700); err != nil && !stopping(path) {
 		return nil, err
 	}
 	defer func() {

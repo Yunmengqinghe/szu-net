@@ -57,6 +57,21 @@ func (f *Failure) Error() string {
 	return msg
 }
 
+// RecheckAfterLogin 只允许从查询状态重新开始，绝不直接重发提交。
+func RecheckAfterLogin(err error) bool {
+	var f *Failure
+	return errors.Is(err, ErrIPChanged) || errors.As(err, &f)
+}
+
+type guardKey struct{}
+
+var ErrSubmissionStopped = errors.New("配置或监测状态已变化，未提交请求")
+
+// WithSubmissionGuard 在门户预查完成后、实际发送认证或注销前复核。
+func WithSubmissionGuard(ctx context.Context, changed func() bool) context.Context {
+	return context.WithValue(ctx, guardKey{}, changed)
+}
+
 func Retryable(err error) bool {
 	var f *Failure
 	return errors.As(err, &f) && f.Temporary && !f.Submitted
@@ -84,6 +99,11 @@ func (c *Client) get(ctx context.Context, step, path string, q url.Values) (stri
 		}
 		var op *net.OpError
 		return fail("网络请求失败", errors.As(err, &op) || errors.Is(err, io.EOF))
+	}
+	if step == submit || step == logout {
+		if changed, _ := ctx.Value(guardKey{}).(func() bool); changed != nil && changed() {
+			return "", ErrSubmissionStopped
+		}
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -117,7 +137,7 @@ func (c *Client) ip(ctx context.Context) (string, error) {
 			return m[1], nil
 		}
 	}
-	return "", errors.New("获取 IP 失败：门户未返回有效 IP")
+	return "", &Failure{Step: "获取 IP", Reason: "门户未返回有效 IP"}
 }
 
 func (c *Client) jsonp(ctx context.Context, step, path string, q url.Values) (map[string]string, error) {

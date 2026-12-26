@@ -16,12 +16,14 @@ import (
 // 一次运行持有同一份生效配置，磁盘上的文件状态可独立变化。
 type session struct {
 	monitor
-	lockPath  string
-	observed  os.FileInfo
-	watcher   *configWatch
-	newClient func(time.Duration) Client
-	files     *dailyLog
-	settings  *slog.Logger
+	state       *stateWriter
+	stateFailed bool
+	lockPath    string
+	observed    os.FileInfo
+	watcher     *configWatch
+	newClient   func(time.Duration) Client
+	files       *dailyLog
+	settings    *slog.Logger
 }
 
 func (s *session) changedOnDisk() bool {
@@ -56,9 +58,9 @@ func (m *session) loop(ctx context.Context, o options, verify bool, stdout, stde
 			action = auth
 			if o.logout {
 				auth.Info("用户主动退出账号")
-				result, err = m.client.Logout(ctx, cfg.Username)
+				result, err = m.client.Logout(srun.WithSubmissionGuard(ctx, m.changedOnDisk), cfg.Username)
 			} else {
-				result, err = m.client.Login(ctx, cfg.Username, cfg.Password, "")
+				result, err = m.client.Login(srun.WithSubmissionGuard(ctx, m.changedOnDisk), cfg.Username, cfg.Password, "")
 				next = cfg.Interval
 			}
 		} else {
@@ -110,6 +112,14 @@ func (m *session) loop(ctx context.Context, o options, verify bool, stdout, stde
 				reportedOnline = false
 			}
 		}
+		if manual && result == srun.LoggedIn {
+			m.lastSuccess = time.Now()
+		}
+		end := time.Now()
+		m.publish(end.Add(next))
+		if first && m.rejected != "" {
+			fmt.Fprintln(stderr, m.rejected+"，后台监测已启动，暂停自动认证，等待更新账号或密码")
+		}
 		if first && !o.logout {
 			m.reportStartup(ctx, result, stdout)
 			first = false
@@ -117,7 +127,7 @@ func (m *session) loop(ctx context.Context, o options, verify bool, stdout, stde
 		if cfg.Interval == 0 {
 			return 0
 		}
-		if !m.awaitNext(ctx, next) {
+		if !m.awaitNext(ctx, end, next) {
 			return 0
 		}
 	}
@@ -158,7 +168,7 @@ func (m *session) reportStartup(ctx context.Context, result srun.Result, stdout 
 			session, _ = m.client.Status(ctx)
 		}
 		if session.State == srun.Online && session.Username != "" {
-			panel(ctx, stdout, session, cfg, cfg.Interval > 0, "")
+			panel(ctx, stdout, session, cfg, cfg.Interval > 0, "", monitorState{})
 			shown = true
 		}
 	}
@@ -166,7 +176,7 @@ func (m *session) reportStartup(ctx context.Context, result srun.Result, stdout 
 		fmt.Fprintln(stdout, result)
 	}
 	if worker, ok := stdout.(*startup); ok && cfg.Interval > 0 {
-		if result == "" {
+		if result == "" && m.rejected == "" {
 			fmt.Fprintln(stdout, "首轮检查未完成，将在后台重试")
 		}
 		if !shown && result != "" {

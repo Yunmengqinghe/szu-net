@@ -130,7 +130,7 @@ func maintain(ctx context.Context, o options, newClient func(time.Duration) Clie
 			fmt.Fprintln(out, "保留日志")
 		}
 	} else {
-		fmt.Fprintln(out, "升级将保留配置、日志和自启动设置")
+		fmt.Fprintln(out, "升级将检查配置并按需迁移，保留有效设置、日志和自启动设置")
 	}
 	if !o.yes {
 		fmt.Fprintln(out, "仅预览。核对路径后加 --yes 执行")
@@ -197,7 +197,7 @@ func maintain(ctx context.Context, o options, newClient func(time.Duration) Clie
 		log.Info("卸载完成")
 		return nil
 	}
-	log.Info("新版程序验证通过，开始替换")
+	log.Info("新版程序验证通过，开始预检配置")
 	if err := inst.upgrade(ctx, stage, release.Version, out, diag); err != nil {
 		return err
 	}
@@ -243,48 +243,87 @@ func (i installation) stop(ctx context.Context, out io.Writer) (*os.File, error)
 		}
 	}
 	path := canonicalPath(i.path)
-	if !i.background && !i.service.Running {
-		if !busy(path) {
-			return nil, nil
-		}
+	lock, err := acquire(path + ".lock")
+	if !i.background && !i.service.Running && err == nil && lock == nil {
 		return nil, errors.New("维护期间出现新任务")
 	}
-	lock, err := acquire(path + ".lock")
 	if err != nil || lock != nil {
 		return lock, err
 	}
 	return stopAndLock(ctx, path)
 }
 
-func (i installation) resume(ctx context.Context, out, diag io.Writer) error {
+func (i installation) resume(ctx context.Context, want string, out, diag io.Writer) error {
 	if i.service.Running {
 		if err := autostart.Manage(ctx, "start", i.path, out); err != nil {
 			return err
 		}
-		for range 50 {
-			if busy(i.path) {
+	} else if i.background {
+		if detachExecutable(ctx, i.exe, []string{"-c", i.path}, out, diag) != 0 {
+			return errors.New("后台监测启动失败")
+		}
+	} else {
+		return nil
+	}
+
+	// 首轮可能经过多次门户请求。仅持有配置锁不能证明新版已经开始监测。
+	check, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	for {
+		state, active := activeState(i.path)
+		if active && state.Executable == i.exe && state.Version == want && state.Service == i.service.Running && !state.Next.IsZero() {
+			if !i.service.Running {
 				return nil
 			}
-			if !wait(ctx, 100*time.Millisecond) {
-				break
+			service, err := autostart.Inspect(check, i.path)
+			if err == nil && service.Running {
+				return nil
 			}
 		}
-		return errors.New("服务未恢复监测")
+		if !wait(check, 250*time.Millisecond) {
+			return errors.New("未确认目标版本已恢复监测")
+		}
 	}
-	if i.background && detachExecutable(ctx, i.exe, []string{"-c", i.path}, out, diag) != 0 {
-		return errors.New("后台监测启动失败")
-	}
-	return nil
 }
 
 func (i installation) upgrade(ctx context.Context, stage, want string, out, diag io.Writer) error {
-	if i.service.Running || i.background {
-		cfg, err := config.Load(i.path, config.Overrides{})
-		if err != nil || cfg.Interval == 0 {
-			return errors.New("当前配置无法恢复监测，请先修正配置")
+	original, err := os.Lstat(i.exe)
+	if err != nil {
+		return err
+	}
+	plan, err := i.prepareConfig(ctx, stage)
+	if err != nil {
+		return err
+	}
+	// 新版检查可能耗时，不能用检查前的任务状态决定要停止哪些进程。
+	current := i
+	if err = current.inspect(ctx, false); err == nil {
+		now, e := os.Lstat(i.exe)
+		if e != nil || !os.SameFile(original, now) || current != i {
+			err = errors.New("配置预检期间程序或运行状态已变化，请重新执行")
 		}
 	}
-	lock, err := i.stop(ctx, out)
+	if err != nil {
+		plan.cleanup(diag)
+		return err
+	}
+	return i.commitUpgrade(ctx, stage, want, out, diag, plan, i.stop, i.resume)
+}
+
+type stopTask func(context.Context, io.Writer) (*os.File, error)
+type resumeTask func(context.Context, string, io.Writer, io.Writer) error
+
+func (i installation) commitUpgrade(ctx context.Context, stage, want string, out, diag io.Writer, p *configPlan, stop stopTask, resume resumeTask) error {
+	keepBackup := false
+	defer func() {
+		if !keepBackup {
+			p.cleanup(diag)
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	lock, err := stop(ctx, out)
 	if err != nil {
 		return err
 	}
@@ -295,29 +334,58 @@ func (i installation) upgrade(ctx context.Context, stage, want string, out, diag
 		}
 	}
 	defer unlock()
-	err = update.Replace(i.exe, stage, func() error {
-		if e := verifyVersion(ctx, i.exe, want); e != nil {
+	var stopErr error
+	if err = p.unchanged(i.path); err == nil {
+		err = update.Replace(i.exe, stage, func() error {
+			if e := verifyVersion(ctx, i.exe, want); e != nil {
+				return e
+			}
+			if e := p.apply(ctx, i); e != nil {
+				return e
+			}
+			unlock()
+			e := resume(ctx, want, out, diag)
+			if e != nil {
+				// 首轮启动超时也可能已有新版进程持锁。先停止它，再恢复旧文件。
+				recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
+				defer cancel()
+				lock, stopErr = stop(recovery, diag)
+			}
 			return e
-		}
-		unlock()
-		e := i.resume(ctx, out, diag)
-		if e != nil && i.service.Running {
-			_ = autostart.Manage(context.WithoutCancel(ctx), "stop", i.path, diag)
-		}
-		return e
-	})
+		})
+	}
+	if err == nil {
+		cleanupImage(stage+".old", diag)
+		fmt.Fprintln(out, "已升级到", want)
+		return nil
+	}
+	var restoreErr error
+	if p.installed && stopErr == nil {
+		restoreErr = p.restore(i.path)
+	}
 	unlock()
-	if err != nil {
-		if errors.Is(err, update.ErrRestore) {
-			return err
-		}
+	if !errors.Is(err, update.ErrRestore) && stopErr == nil && restoreErr == nil {
 		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
 		defer cancel()
-		return errors.Join(fmt.Errorf("升级失败: %w", err), i.resume(recovery, out, diag))
+		restoreErr = resume(recovery, version, out, diag)
 	}
-	cleanupImage(stage+".old", diag)
-	fmt.Fprintln(out, "已升级到", want)
-	return nil
+	if errors.Is(err, update.ErrRestore) || stopErr != nil || restoreErr != nil {
+		keepBackup = true
+		paths := "程序路径 " + i.exe
+		// Replace 成功回退后已将备份移回程序路径。若任务仍未恢复，额外保留旧映像。
+		if !errors.Is(err, update.ErrRestore) {
+			if linkErr := os.Link(i.exe, stage+".old"); linkErr == nil {
+				paths += "，原程序备份 " + stage + ".old"
+			} else {
+				paths += "，原程序已就位，无法另存备份 " + linkErr.Error()
+			}
+		}
+		if p.backup != "" {
+			paths += "，原配置备份 " + p.backup
+		}
+		return errors.Join(err, stopErr, restoreErr, fmt.Errorf("升级回滚未完成，请手动恢复，%s", paths))
+	}
+	return fmt.Errorf("升级失败: %w", err)
 }
 
 func (i installation) uninstall(ctx context.Context, o options, newClient func(time.Duration) Client, stage string, out, diag io.Writer) error {

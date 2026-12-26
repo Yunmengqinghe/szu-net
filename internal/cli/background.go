@@ -54,6 +54,9 @@ func (s *startup) finish(code int) {
 	s.diag = bytes.Buffer{}
 }
 func Run(ctx context.Context, args []string, newClient func(time.Duration) Client, out, diag io.Writer) int {
+	if len(args) == 2 && args[0] == "--internal-migrate" {
+		return migrateCopy(args[1], diag)
+	}
 	if len(args) == 1 && args[0] == "--internal-monitor" {
 		var req launch
 		if json.NewDecoder(os.Stdin).Decode(&req) != nil {

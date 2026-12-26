@@ -38,9 +38,27 @@ func (d *demoClient) Logout(context.Context, string) (srun.Result, error) { retu
 func demoFactory(time.Duration) Client                                    { return &demoClient{} }
 
 func TestMain(m *testing.M) {
-	if len(os.Args) == 2 && os.Args[1] == "--internal-monitor" {
+	if len(os.Args) > 1 && (os.Args[1] == "--check-config" || os.Args[1] == "--internal-migrate" || os.Args[1] == "--version") {
+		version = "v2.0.0"
+		os.Exit(Run(context.Background(), os.Args[1:], nil, os.Stdout, os.Stderr))
+	}
+	if len(os.Args) > 1 && (os.Args[1] == "--internal-monitor" || os.Args[1] == "--internal-service") {
+		if image := os.Getenv("SZU_TEST_NEW_IMAGE"); image != "" {
+			running, e := os.Stat(os.Args[0])
+			newImage, err := os.Stat(image)
+			if e == nil && err == nil && os.SameFile(running, newImage) {
+				version = "v2.0.0"
+				if os.Getenv("SZU_TEST_FAIL_START") != "" {
+					os.Exit(1)
+				}
+			}
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-		code := Run(ctx, os.Args[1:], demoFactory, os.Stdout, os.Stderr)
+		factory := demoFactory
+		if os.Getenv("SZU_TEST_LOGIN_RECORD") != "" {
+			factory = credentialFactory
+		}
+		code := Run(ctx, os.Args[1:], factory, os.Stdout, os.Stderr)
 		cancel()
 		os.Exit(code)
 	}
@@ -93,7 +111,7 @@ func TestStatusPanel(t *testing.T) {
 		}
 	}
 	w := &startup{color: true}
-	panel(t.Context(), w, srun.Session{State: srun.Offline, Product: "\033[1m"}, config.Config{}, false, "")
+	panel(t.Context(), w, srun.Session{State: srun.Offline, Product: "\033[1m"}, config.Config{}, false, "", monitorState{})
 	if !strings.Contains(w.String(), "\033[1;91m") || strings.Contains(w.String(), "产品名称") {
 		t.Fatal(w.String())
 	}
@@ -103,7 +121,7 @@ func TestRunningPanel(t *testing.T) {
 	configFile(t, "")
 	for _, color := range []bool{false, true} {
 		w := &startup{color: color}
-		panel(t.Context(), w, srun.Session{State: srun.Online, Product: "\x1b[92munsafe"}, config.Config{Interval: 15 * time.Minute}, true, "可用")
+		panel(t.Context(), w, srun.Session{State: srun.Online, Product: "\x1b[92munsafe"}, config.Config{Interval: 15 * time.Minute}, true, "可用", monitorState{})
 		out := w.String()
 		if strings.Count(out, "监测状态") != 1 || !strings.Contains(out, "运行中") || !strings.Contains(out, "15 分钟") || strings.Contains(out, "unsafe") || strings.Contains(out, "\x1b[92m运行中\x1b[0m") != color {
 			t.Fatal(out)

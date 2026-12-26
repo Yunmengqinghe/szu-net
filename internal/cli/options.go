@@ -10,10 +10,10 @@ import (
 )
 
 type options struct {
-	checkUpdate, upgrade, uninstall, yes, purgeConfig, purgeLogs bool
-	path, autostart                                              string
-	logout, clear, status, version                               bool
-	overrides                                                    config.Overrides
+	checkConfig, checkUpdate, upgrade, uninstall, yes, purgeConfig, purgeLogs bool
+	path, autostart                                                           string
+	logout, clear, status, version                                            bool
+	overrides                                                                 config.Overrides
 }
 
 func parse(args []string) (options, error) {
@@ -41,6 +41,7 @@ func parse(args []string) (options, error) {
 	bind("", "autostart", &autostart)
 	var path *string
 	bind("c", "config", &path)
+	fs.BoolVar(&o.checkConfig, "check-config", false, "")
 	fs.BoolVar(&o.checkUpdate, "check-update", false, "")
 	fs.BoolVar(&o.upgrade, "upgrade", false, "")
 	fs.BoolVar(&o.uninstall, "uninstall", false, "")
@@ -58,6 +59,9 @@ func parse(args []string) (options, error) {
 	}
 	if fs.NArg() != 0 {
 		return o, errors.New("不接受位置参数，请使用 -h 查看选项")
+	}
+	if o.checkConfig && (o.checkUpdate || o.version || o.status || o.clear || o.logout || o.upgrade || o.uninstall || autostart != nil || o.overrides != (config.Overrides{})) {
+		return o, errors.New("--check-config 只能单独使用或搭配 -c")
 	}
 	if o.version && fs.NFlag() != 1 {
 		return o, errors.New("--version 只能单独使用")
@@ -120,6 +124,7 @@ func usage(w io.Writer) {
   --log-max-days 天数        日志保留天数
   -l, --logout               停止监测并注销当前登录，保留配置
   -s, --status               查看校园网、外网和监测状态
+  --check-config             只读校验配置，可搭配 -c
   --check-update             查询适用的发行包
   --upgrade                  预览升级，加 --yes 确认下载、校验并原地替换
   --uninstall                预览卸载，加 --yes 确认停止监测、删除自启动和程序

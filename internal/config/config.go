@@ -64,26 +64,24 @@ func defaultFields() map[string]string {
 
 func defaultYAML() []byte {
 	d := defaultFields()
-	return []byte(fmt.Sprintf(`username: ""
+	return []byte(fmt.Sprintf(`config_version: %d
+username: ""
 password: ""
 
 login:
-  # 0 仅登录一次，后台监测间隔至少 5 分钟。
   interval: %s
   timeout: %s
 
 network:
-  # 可增删 HTTPS 地址，至少保留一个。
   urls:
     - %s
-  # 单个网站的检测超时时间。
   timeout: %s
   attempts: %s
 
 log:
   level: %s
   max_days: %s
-`, d["login.interval"], d["login.timeout"], strings.ReplaceAll(d["network.urls"], ",", "\n    - "), d["network.timeout"], d["network.attempts"], d["log.level"], d["log.max_days"]))
+`, CurrentVersion, d["login.interval"], d["login.timeout"], strings.ReplaceAll(d["network.urls"], ",", "\n    - "), d["network.timeout"], d["network.attempts"], d["log.level"], d["log.max_days"]))
 }
 
 func EnsureDefault() (bool, error) {

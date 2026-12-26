@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -33,6 +34,9 @@ type Session struct {
 
 var ErrIPChanged = errors.New("终端 IP 已变化，等待重新查询状态")
 
+// 仅提取开头独立的 E 加四位数字，避免把门户回显的请求内容写入日志。
+var portalErrorCode = regexp.MustCompile(`^(E[0-9]{4})($|[:：,，\s])`)
+
 // 单次登录传空值，定时重连时核对本轮确认离线的 IP。
 func (c *Client) Login(ctx context.Context, username, password, offlineIP string) (Result, error) {
 	ip, err := c.ip(ctx)
@@ -47,7 +51,10 @@ func (c *Client) Login(ctx context.Context, username, password, offlineIP string
 	if err != nil {
 		return "", err
 	}
-	if token["error"] != "ok" || strings.TrimSpace(token["challenge"]) == "" {
+	if token["error"] == "ok" && strings.TrimSpace(token["challenge"]) == "" {
+		return "", &Failure{Step: "获取 challenge", Reason: "challenge 为空"}
+	}
+	if token["error"] != "ok" {
 		return "", errors.New("获取 challenge 失败：门户拒绝或 challenge 为空")
 	}
 	params, err := loginParams(username, password, ip, token["challenge"])
@@ -70,6 +77,12 @@ func (c *Client) Login(ctx context.Context, username, password, offlineIP string
 				return "", errors.New("提交认证失败：需要修改密码")
 			case "vcode_error":
 				return "", errors.New("提交认证失败：验证码错误")
+			}
+		}
+		for _, field := range []string{reply["error"], reply["error_msg"]} {
+			match := portalErrorCode.FindStringSubmatch(strings.TrimSpace(field))
+			if match != nil && !strings.Contains(username, match[1]) && !strings.Contains(password, match[1]) {
+				return "", errors.New("提交认证失败：门户拒绝认证（错误码 " + match[1] + "）")
 			}
 		}
 		if reply["error_msg"] != "" {

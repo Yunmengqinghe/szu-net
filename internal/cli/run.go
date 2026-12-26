@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"time"
 
 	"szu-net/internal/autostart"
 	"szu-net/internal/config"
+	"szu-net/internal/platform"
 	"szu-net/internal/srun"
 )
 
@@ -38,6 +40,19 @@ func dispatch(ctx context.Context, args []string, newClient func(time.Duration) 
 		usage(stderr)
 		return 2
 	}
+	if o.checkConfig {
+		data, err := config.Check(o.path)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+		if data != nil {
+			fmt.Fprintln(stdout, checkMigration)
+		} else {
+			fmt.Fprintln(stdout, checkOK)
+		}
+		return 0
+	}
 	if o.version {
 		fmt.Fprintf(stdout, "szu-net %s %s/%s\n", version, runtime.GOOS, runtime.GOARCH)
 		return 0
@@ -54,7 +69,7 @@ func dispatch(ctx context.Context, args []string, newClient func(time.Duration) 
 			return detach(ctx, args, stdout, stderr)
 		}
 	}
-	if o.path == "" && !o.clear && o.autostart == "" {
+	if o.path == "" && !o.status && !o.clear && o.autostart == "" {
 		created, e := config.EnsureDefault()
 		if e != nil {
 			fmt.Fprintln(stderr, "无法初始化配置", e)
@@ -73,6 +88,15 @@ func dispatch(ctx context.Context, args []string, newClient func(time.Duration) 
 		c, e := config.LoadStatus(o.path)
 		if e != nil {
 			fmt.Fprintln(stderr, e)
+			path := o.path
+			if path == "" {
+				if base, err := config.UserDir(); err == nil {
+					path = filepath.Join(base, "config.yaml")
+				}
+			}
+			if snapshot, active := activeState(path); active {
+				panel(ctx, stdout, srun.Session{}, config.Config{Path: path}, true, "", snapshot)
+			}
 			return 2
 		}
 		session, e := newClient(c.Timeout).Status(ctx)
@@ -80,7 +104,8 @@ func dispatch(ctx context.Context, args []string, newClient func(time.Duration) 
 		if probe(ctx, c) {
 			net = "可用"
 		}
-		panel(ctx, stdout, session, c, busy(c.Path), net)
+		snapshot, running := activeState(c.Path)
+		panel(ctx, stdout, session, c, running, net, snapshot)
 		if e != nil {
 			fmt.Fprintln(stderr, e)
 			return 1
@@ -157,6 +182,25 @@ func manageStartup(ctx context.Context, o options, stdout, stderr io.Writer) int
 	if err := autostart.Manage(ctx, o.autostart, o.path, stdout); err != nil {
 		return fail(1, err)
 	}
+	if o.autostart == "enable" && platform.IsOpenWrt() {
+		check, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		for {
+			service, err := autostart.Inspect(check, o.path)
+			if s, active := activeState(o.path); err == nil && service.Enabled && active {
+				if !s.Service {
+					fmt.Fprintln(stdout, "普通后台监测仍在运行，系统服务将在下次开机时接管")
+					break
+				}
+				if service.Running {
+					break
+				}
+			}
+			if !wait(check, 250*time.Millisecond) {
+				return fail(1, errors.New("已注册自启动，但未确认 OpenWrt 服务接管监测，请用 -s 核对当前状态"))
+			}
+		}
+	}
 	log.Info(action + "完成")
 	if resume {
 		args := []string{}
@@ -210,13 +254,23 @@ func runSession(ctx context.Context, o options, newClient func(time.Duration) Cl
 		cfg.Interval = 0
 	}
 	path := canonicalPath(cfg.Path)
+	replacing := verify && busy(path)
 	lock, code := claimSession(ctx, path, o.logout || verify, cfg.Interval == 0, stopOnly, stdout, stderr)
 	if lock == nil {
 		return code
 	}
 	defer lock.Close()
+	var state *stateWriter
 	if cfg.Interval > 0 {
-		unregister, e := registerMonitor(path)
+		var runtimeDir string
+		state, err = newStateWriter()
+		if err == nil {
+			defer state.close()
+			runtimeDir = state.dir
+		} else {
+			settings.Warn("无法创建运行状态目录", "原因", err)
+		}
+		unregister, e := registerMonitor(path, runtimeDir)
 		if e != nil {
 			fmt.Fprintln(stderr, "无法记录监测归属", e)
 		} else {
@@ -231,7 +285,7 @@ func runSession(ctx context.Context, o options, newClient func(time.Duration) Cl
 			probe: probe, cfg: cfg, client: newClient(cfg.Timeout),
 			log: files.logger("监测"), reconnect: files.logger("重连"),
 		},
-		observed: info, lockPath: path, newClient: newClient, files: files, settings: settings,
+		state: state, observed: info, lockPath: path, newClient: newClient, files: files, settings: settings,
 	}
 	m.changed = m.changedOnDisk
 	if cfg.Interval > 0 && watch != nil {
@@ -242,5 +296,9 @@ func runSession(ctx context.Context, o options, newClient func(time.Duration) Cl
 			settings.Debug("文件事件不可用，使用轮询")
 		}
 	}
-	return m.loop(ctx, o, verify, stdout, stderr)
+	code = m.loop(ctx, o, verify, stdout, stderr)
+	if replacing && code == 1 {
+		fmt.Fprintln(stderr, "原监测已停止，请核对凭据后用原配置重新启动监测")
+	}
+	return code
 }

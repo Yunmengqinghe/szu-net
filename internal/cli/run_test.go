@@ -130,8 +130,8 @@ func TestPeriodicStatus(t *testing.T) {
 	})
 }
 
-func TestStopOnRejection(t *testing.T) {
-	for _, args := range [][]string{{"-t", "30m"}, {}} {
+func TestSingleRejection(t *testing.T) {
+	for _, args := range [][]string{{"-t", "0", "-p", "fake"}, {}} {
 		path := configFile(t, "login: {retry_timeout: 5m}")
 		calls := 0
 		f := fake{status: func(context.Context) (srun.State, error) { return srun.Offline, nil }, login: func(context.Context) (srun.Result, error) {
@@ -221,7 +221,7 @@ func TestBackoffCapAndReset(t *testing.T) {
 			}}
 		code, _, _ := execute(ctx, f, "-c", path)
 		// 秒数从首次尝试开始计算。第七次成功，下一轮从 20 秒重新退避。
-		want := []int64{0, 20, 60, 140, 300, 600, 900, 1500, 1520}
+		want := []int64{0, 20, 60, 140, 300, 600, 620, 1220, 1240}
 		if code != 130 || !slices.Equal(starts, want) {
 			t.Fatal(code, starts)
 		}

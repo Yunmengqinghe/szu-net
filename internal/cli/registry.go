@@ -10,9 +10,16 @@ import (
 )
 
 // 进程退出后仍可能留下登记文件，必须再用配置锁确认。
-type registration struct{ Executable, Config string }
+type registration struct {
+	Executable, Config, Runtime string
+	Service                     bool
+}
 
-func registerMonitor(path string) (func(), error) {
+func (r registration) live() bool {
+	return r.Runtime == "" || busy(filepath.Join(r.Runtime, "live"))
+}
+
+func registerMonitor(path, runtimeDir string) (func(), error) {
 	base, err := config.UserDir()
 	if err != nil {
 		return nil, err
@@ -39,7 +46,8 @@ func registerMonitor(path string) (func(), error) {
 		return nil, err
 	}
 	cleanup := func() { os.Remove(f.Name()) }
-	if err = errors.Join(json.NewEncoder(f).Encode(registration{exe, path}), f.Close()); err != nil {
+	r := registration{Executable: exe, Config: path, Runtime: runtimeDir, Service: len(os.Args) > 1 && (os.Args[1] == "--internal-service" || os.Args[1] == "--foreground")}
+	if err = errors.Join(json.NewEncoder(f).Encode(r), f.Close()); err != nil {
 		cleanup()
 		return nil, err
 	}
@@ -71,7 +79,7 @@ func checkMonitors(base, exe, path string, purgeLogs bool) (bool, error) {
 		if json.Unmarshal(b, &r) != nil || !filepath.IsAbs(r.Config) {
 			continue
 		}
-		if !busy(r.Config) {
+		if !busy(r.Config) || !r.live() {
 			continue
 		}
 		if r.Config == path && r.Executable == exe {

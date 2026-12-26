@@ -14,9 +14,14 @@ import (
 
 var lineNumber = regexp.MustCompile(`line [0-9]+`)
 
-func read(r io.Reader, fields map[string]string, doc *yaml.Node) error {
+type document struct {
+	yaml.Node
+	migrated bool
+}
+
+func read(r io.Reader, fields map[string]string, doc *document) error {
 	dec := yaml.NewDecoder(r)
-	if err := dec.Decode(doc); err != nil {
+	if err := dec.Decode(&doc.Node); err != nil {
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
@@ -26,6 +31,11 @@ func read(r io.Reader, fields map[string]string, doc *yaml.Node) error {
 		}
 		return fmt.Errorf("YAML 解析失败 (%s)，请检查编码及缩进", position)
 	}
+	changed, err := migrate(doc.Content[0])
+	if err != nil {
+		return err
+	}
+	doc.migrated = changed
 	if err := mapping(doc.Content[0], "", fields); err != nil {
 		return err
 	}
@@ -82,8 +92,7 @@ func mapping(n *yaml.Node, prefix string, fields map[string]string) error {
 				return fmt.Errorf("第 %d 行 %s 类型错误", value.Line, name)
 			}
 			fields[name] = value.Value
-		case "login.retry_timeout":
-			// 旧配置中的退避上限不再生效。
+		case "config_version":
 			continue
 		case "login.retry":
 			return fmt.Errorf("第 %d 行 login.retry 已停用，请删除该项", key.Line)
@@ -103,7 +112,7 @@ func keyIndex(n *yaml.Node, key string) int {
 	return -1
 }
 
-func readFile(path string, fields map[string]string) (string, *yaml.Node, error) {
+func readFile(path string, fields map[string]string) (string, *document, error) {
 	explicit := path != ""
 	if !explicit {
 		dir, err := UserDir()
@@ -120,9 +129,16 @@ func readFile(path string, fields map[string]string) (string, *yaml.Node, error)
 		return "", nil, err
 	}
 	defer f.Close()
-	var doc yaml.Node
+	var doc document
 	if err := read(f, fields, &doc); err != nil {
 		return "", nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if len(doc.Content) == 0 {
+		doc.Kind = yaml.DocumentNode
+		doc.Content = []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map"}}
+		if _, err := migrate(doc.Content[0]); err != nil {
+			return "", nil, err
+		}
 	}
 	return path, &doc, nil
 }
@@ -202,10 +218,7 @@ func applyOptions(root *yaml.Node, o Overrides) bool {
 	return changed
 }
 
-func saveOptions(path string, doc *yaml.Node, o Overrides, clear bool) error {
-	if len(doc.Content) == 0 {
-		doc.Content = []*yaml.Node{{Kind: yaml.MappingNode}}
-	}
+func saveOptions(path string, doc *document, o Overrides, clear bool) error {
 	if clear {
 		empty := ""
 		o = Overrides{Username: &empty, Password: &empty}
@@ -213,7 +226,7 @@ func saveOptions(path string, doc *yaml.Node, o Overrides, clear bool) error {
 	if !applyOptions(doc.Content[0], o) {
 		return nil
 	}
-	data, err := yaml.Marshal(doc)
+	data, err := yaml.Marshal(&doc.Node)
 	if err != nil {
 		return errors.New("无法编码配置")
 	}

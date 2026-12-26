@@ -88,6 +88,10 @@ func TestResponses(t *testing.T) {
 		{2, `callback({"error":"ok"})`, 200, "challenge", false},
 		{3, `callback({"res":"ok","suc_msg":"ip_already_online_error"})`, 200, "已在线", false},
 		{3, `callback({"res":"fail","error_msg":"password_error"})`, 200, "账号或密码错误", false},
+		{3, `callback({"res":"fail","error_msg":"E2553: fake https://secret"})`, 200, "错误码 E2553", false},
+		{3, `callback({"res":"fail","error":"E1234","error_msg":"fake"})`, 200, "错误码 E1234", false},
+		{3, `callback({"res":"fail","error":"E1234","error_msg":"password_error"})`, 200, "账号或密码错误", false},
+		{3, `callback({"res":"fail","error_msg":"E12345: fake"})`, 200, "门户拒绝认证，请", false},
 		{3, `callback({"res":"fail","error_msg":"拒绝 fake https://secret"})`, 200, "拒绝", false},
 		{3, `callback({"res":"fail","res":"ok"})`, 200, "未知", false},
 		{3, `callback({"res":"fail","error":"account_locked"})`, 200, "锁定", false},
@@ -181,6 +185,25 @@ func TestStatus(t *testing.T) {
 		})
 		if got, err := c.Status(context.Background()); got.State != want || (err != nil) != (want == Unknown) {
 			t.Fatal(body, got, err)
+		}
+	}
+}
+
+func TestReflectedErrorCode(t *testing.T) {
+	c := portal(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/srun_portal_success":
+			fmt.Fprint(w, ipBody)
+		case "/cgi-bin/get_challenge":
+			fmt.Fprint(w, challengeBody)
+		default:
+			fmt.Fprint(w, `callback({"res":"fail","error_msg":"E1234: secret"})`)
+		}
+	})
+	for _, credentials := range [][2]string{{"E1234", "fake"}, {"001", "E1234: secret"}} {
+		_, err := c.Login(t.Context(), credentials[0], credentials[1], "")
+		if err == nil || strings.Contains(err.Error(), "E1234") || strings.Contains(err.Error(), "secret") {
+			t.Fatal(err)
 		}
 	}
 }

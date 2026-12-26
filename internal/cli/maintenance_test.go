@@ -72,7 +72,7 @@ func TestMaintenanceRejectsOtherActiveConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lock.Close()
-	remove, err := registerMonitor(path)
+	remove, err := registerMonitor(path, "")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -36,7 +36,7 @@ func autoLabel(ctx context.Context, path string) string {
 	}
 	return "未开启"
 }
-func panel(ctx context.Context, w io.Writer, s srun.Session, c config.Config, running bool, network string) {
+func panel(ctx context.Context, w io.Writer, s srun.Session, c config.Config, running bool, network string, snapshot monitorState) {
 	color := colors(w)
 	paint := func(code, str string) string {
 		if color {
@@ -89,6 +89,29 @@ func panel(ctx context.Context, w io.Writer, s srun.Session, c config.Config, ru
 		state = "运行中"
 	}
 	row("监测状态", state)
+	if running {
+		s := snapshot
+		if s.Interval > 0 {
+			c.Interval = s.Interval
+		}
+		if !s.Next.IsZero() && !time.Now().Before(s.Next) && !s.Suspended {
+			s.Phase = "正在检查"
+		}
+		row("运行阶段", s.Phase)
+		if s.Failures > 0 {
+			row("连续失败", strconv.Itoa(s.Failures)+" 次")
+		}
+		if s.Delay > 0 {
+			row("本轮等待", durationText(s.Delay))
+		}
+		if s.Next.After(time.Now()) {
+			row("下次检查", s.Next.In(logZone).Format(time.DateTime))
+		}
+		if !s.Success.IsZero() {
+			row("最近成功", s.Success.In(logZone).Format(time.DateTime))
+		}
+		row("最近异常", s.Issue)
+	}
 	if c.Interval > 0 {
 		row("检查间隔", durationText(c.Interval))
 	}

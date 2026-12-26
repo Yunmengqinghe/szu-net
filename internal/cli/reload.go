@@ -13,8 +13,7 @@ import (
 )
 
 // 保留原检查起点。保存、修复配置或只改注释都不会跳过网络退避。
-func (m *session) awaitNext(ctx context.Context, next time.Duration) bool {
-	end := time.Now()
+func (m *session) awaitNext(ctx context.Context, end time.Time, next time.Duration) bool {
 	for ctx.Err() == nil && m.watcher.wait(ctx, m.changedOnDisk, time.Until(end.Add(next))) {
 		if stopping(m.lockPath) {
 			return false
@@ -36,30 +35,45 @@ func (m *session) awaitNext(ctx context.Context, next time.Duration) bool {
 		}
 		// 即使校验失败也要记住已观察的文件，防止同一个错误立即唤醒下一轮。
 		wasPaused := m.paused
-		m.paused = errors.Is(err, config.ErrIncomplete) || errors.Is(err, os.ErrNotExist)
 		if err != nil {
+			m.paused = m.paused || errors.Is(err, config.ErrIncomplete) || errors.Is(err, os.ErrNotExist)
 			if m.paused {
+				m.publish(end.Add(next))
 				m.settings.Error("配置加载失败，暂停自动登录和退出账号", "原因", err)
 			} else {
 				m.settings.Error("配置加载失败，保留原设置", "原因", err)
 			}
 			continue
 		}
-		if wasPaused {
+		m.paused = false
+		if m.rejected != "" && (updated.Username != m.cfg.Username || updated.Password != m.cfg.Password) {
+			m.rejected = ""
+			m.resetFailures()
+			next = 0
+			m.settings.Info("凭据已更新，重新检查门户状态")
+		}
+		if wasPaused && !m.suspended() {
 			m.settings.Info("配置已修复，恢复自动认证")
 		}
 		changed := changedFields(m.cfg, updated)
 		if changed == "" {
+			if wasPaused {
+				m.publish(end.Add(next))
+			}
 			continue
 		}
 		if m.cfg.Timeout != updated.Timeout {
 			m.client = m.newClient(updated.Timeout)
 		}
-		if next > 0 && m.delay == 0 {
+		if next > 0 && m.delay == 0 && updated.Interval != m.cfg.Interval {
 			next = updated.Interval
+			if !m.cycleStart.IsZero() {
+				next = max(0, m.cycleStart.Add(updated.Interval).Sub(end))
+			}
 		}
 		m.files.configure(updated)
 		m.cfg = updated
+		m.publish(end.Add(next))
 		m.settings.Info("新配置已生效，" + changed)
 	}
 	return true
