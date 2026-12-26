@@ -302,3 +302,20 @@ func TestMaintenanceReservesIdleConfig(t *testing.T) {
 		t.Fatal("并发维护未被阻止")
 	}
 }
+
+func TestMissingConfigKeepsCanonicalPath(t *testing.T) {
+	dir := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(dir, alias); err != nil {
+		t.Skipf("无法创建目录符号链接: %v", err)
+	}
+	path := filepath.Join(alias, "config.yaml")
+	writeFixture(t, path, "")
+	want := canonicalPath(path)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if got := canonicalPath(path); got != want {
+		t.Fatalf("配置删除后路径变为 %q，期望 %q", got, want)
+	}
+}

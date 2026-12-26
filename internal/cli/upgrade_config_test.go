@@ -55,6 +55,11 @@ func TestUpgradeConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Windows 无法删除正在运行的测试程序的硬链接。
+	image, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, mode := range []string{"idle", "background", "service"} {
 		for _, scenario := range []string{"success", "current", "invalid", "edit", "failure", "recovery-failure", "missing"} {
 			t.Run(mode+"/"+scenario, func(t *testing.T) {
@@ -62,14 +67,8 @@ func TestUpgradeConfig(t *testing.T) {
 				i := installation{exe: filepath.Join(dir, "installed.exe"), path: filepath.Join(dir, "custom config.yaml"), background: mode == "background"}
 				i.service.Running = mode == "service"
 				stage := filepath.Join(dir, "stage.exe")
-				if err := os.Link(exe, stage); err != nil {
-					data, e := os.ReadFile(exe)
-					if e != nil {
-						t.Fatal(e)
-					}
-					if e = os.WriteFile(stage, data, 0700); e != nil {
-						t.Fatal(e)
-					}
+				if err := os.WriteFile(stage, image, 0700); err != nil {
+					t.Fatal(err)
 				}
 				writeFixture(t, i.exe, "old")
 				body := "username: 001\npassword: ' private # '\ninterval: 15m\nlog_level: warn\nlog_max_days: 14\nlogin: {retry_timeout: 5m, timeout: 7s}\nnetwork: {attempts: 3}\n"

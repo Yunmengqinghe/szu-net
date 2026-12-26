@@ -13,6 +13,10 @@ func canonicalPath(path string) string {
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
 		return resolved
 	}
+	// 配置被删除后，仍要解析父目录中的符号链接和 Windows 短路径。
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
+		return filepath.Join(dir, filepath.Base(path))
+	}
 	return path
 }
 
