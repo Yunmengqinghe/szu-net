@@ -9,8 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"time"
-
-	"szu-net/internal/config"
 )
 
 // 仅通过匿名管道传递启动参数，避免子进程命令行长期暴露密码。
@@ -71,13 +69,7 @@ func Run(ctx context.Context, args []string, newClient func(time.Duration) Clien
 	if len(args) >= 2 && (args[0] == "--internal-service" || args[0] == "--foreground") && args[1] == "-c" {
 		return run(ctx, args[1:], newClient, out, diag, watchConfig, (&networkProbe{client: probeClient}).check)
 	}
-	o, err := parse(args)
-	if err == nil && !o.logout && !o.status && !o.clear && o.autostart == "" {
-		if c, e := config.Load(o.path, o.overrides); e == nil && c.Interval > 0 {
-			return detach(ctx, args, out, diag)
-		}
-	}
-	return run(ctx, args, newClient, out, diag, watchConfig, (&networkProbe{client: probeClient}).check)
+	return dispatch(ctx, args, newClient, out, diag, watchConfig, (&networkProbe{client: probeClient}).check, true)
 }
 func detach(ctx context.Context, args []string, out, diag io.Writer) int {
 	exe, err := os.Executable()
@@ -85,6 +77,9 @@ func detach(ctx context.Context, args []string, out, diag io.Writer) int {
 		fmt.Fprintln(diag, err)
 		return 1
 	}
+	return detachExecutable(ctx, exe, args, out, diag)
+}
+func detachExecutable(ctx context.Context, exe string, args []string, out, diag io.Writer) int {
 	cmd := exec.Command(exe, "--internal-monitor")
 	configureProcess(cmd)
 	data, _ := json.Marshal(launch{args, colors(out)})

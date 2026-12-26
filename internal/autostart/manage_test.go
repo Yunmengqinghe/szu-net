@@ -56,7 +56,7 @@ func TestLinuxLifecycle(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("PATH", home)
 	stub := filepath.Join(home, "systemctl")
-	if err := os.WriteFile(stub, []byte("#!/bin/sh\necho \"$@\"\n"), 0700); err != nil {
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\necho \"$@\"\necho UnitFileState=enabled\necho ActiveState=active\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
@@ -73,7 +73,7 @@ func TestLinuxLifecycle(t *testing.T) {
 			}
 		}
 	}
-	for _, want := range []string{"--user enable szu-net.service", "--user restart szu-net.service", "--user show", "--user disable --now", "未启用自启动"} {
+	for _, want := range []string{"--user enable szu-net.service", "--user restart szu-net.service", "已启用自启动", "服务运行中", "--user disable --now", "未启用自启动"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatal(want, out.String())
 		}
@@ -109,5 +109,40 @@ esac
 	data, err := os.ReadFile(script + ".calls")
 	if err != nil || string(data) != "enable\nrunning\nstart\nenable\nrunning\nrestart\n" {
 		t.Fatal(string(data), err)
+	}
+}
+
+func TestRefuseDifferentService(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("systemd")
+	}
+	if _, err := os.Stat("/etc/openwrt_release"); err == nil {
+		t.Skip("OpenWrt")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", home)
+	if err := os.WriteFile(filepath.Join(home, "systemctl"), []byte("#!/bin/sh\necho called\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	a := filepath.Join(home, "a.yaml")
+	var out bytes.Buffer
+	if err := Manage(t.Context(), "enable", a, &out); err != nil {
+		t.Fatal(err)
+	}
+	file, _ := definition("linux", home, "", "")
+	before, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"status", "enable", "disable"} {
+		out.Reset()
+		if err := Manage(t.Context(), action, filepath.Join(home, "b.yaml"), &out); err == nil || strings.Contains(out.String(), "called") {
+			t.Errorf("%s: %v %s", action, err, out.String())
+		}
+		after, err := os.ReadFile(file)
+		if err != nil || !bytes.Equal(before, after) {
+			t.Fatal("service changed", err)
+		}
 	}
 }

@@ -10,9 +10,10 @@ import (
 )
 
 type options struct {
-	path, autostart       string
-	logout, clear, status bool
-	overrides             config.Overrides
+	checkUpdate, upgrade, uninstall, yes, purgeConfig, purgeLogs bool
+	path, autostart                                              string
+	logout, clear, status, version                               bool
+	overrides                                                    config.Overrides
 }
 
 func parse(args []string) (options, error) {
@@ -40,6 +41,13 @@ func parse(args []string) (options, error) {
 	bind("", "autostart", &autostart)
 	var path *string
 	bind("c", "config", &path)
+	fs.BoolVar(&o.checkUpdate, "check-update", false, "")
+	fs.BoolVar(&o.upgrade, "upgrade", false, "")
+	fs.BoolVar(&o.uninstall, "uninstall", false, "")
+	fs.BoolVar(&o.yes, "yes", false, "")
+	fs.BoolVar(&o.purgeConfig, "purge-config", false, "")
+	fs.BoolVar(&o.purgeLogs, "purge-logs", false, "")
+	fs.BoolVar(&o.version, "version", false, "")
 	fs.BoolVar(&o.status, "s", false, "")
 	fs.BoolVar(&o.status, "status", false, "")
 	fs.BoolVar(&o.clear, "clear-credentials", false, "")
@@ -50,6 +58,22 @@ func parse(args []string) (options, error) {
 	}
 	if fs.NArg() != 0 {
 		return o, errors.New("不接受位置参数，请使用 -h 查看选项")
+	}
+	if o.version && fs.NFlag() != 1 {
+		return o, errors.New("--version 只能单独使用")
+	}
+	if o.checkUpdate && fs.NFlag() != 1 {
+		return o, errors.New("--check-update 只能单独使用")
+	}
+	if o.upgrade || o.uninstall {
+		if o.upgrade && o.uninstall || o.status || o.clear || autostart != nil || o.overrides != (config.Overrides{}) || o.upgrade && o.logout {
+			return o, errors.New("维护操作与其他命令冲突")
+		}
+	} else if o.yes {
+		return o, errors.New("--yes 仅用于升级或卸载")
+	}
+	if (o.purgeConfig || o.purgeLogs) && !o.uninstall {
+		return o, errors.New("删除配置或日志仅用于卸载")
 	}
 	if o.status && (o.clear || o.logout || autostart != nil || o.overrides != (config.Overrides{})) {
 		return o, errors.New("-s 只能单独使用或搭配 -c")
@@ -96,6 +120,11 @@ func usage(w io.Writer) {
   --log-max-days 天数        日志保留天数
   -l, --logout               停止监测并注销当前登录，保留配置
   -s, --status               查看校园网、外网和监测状态
+  --check-update             查询适用的发行包
+  --upgrade                  预览升级，加 --yes 确认下载、校验并原地替换
+  --uninstall                预览卸载，加 --yes 确认停止监测、删除自启动和程序
+                             可选 --logout、--purge-config、--purge-logs
+  --version                  查看版本及构建平台
   -h, --help                 查看帮助
 示例：
   szu-net -u USER_ID -p PASSWORD

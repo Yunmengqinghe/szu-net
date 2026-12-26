@@ -53,7 +53,7 @@ func TestConfigWatchReplacement(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	done := make(chan bool, 1)
-	go func() { done <- w.wait(ctx, path, before, time.Hour) }()
+	go func() { done <- w.wait(ctx, func() bool { return fileChanged(path, before) }, time.Hour) }()
 	time.Sleep(30 * time.Millisecond)
 	interval := "5m"
 	_, err = config.LoadAndSave(path, config.Overrides{Interval: &interval})
@@ -70,7 +70,7 @@ func TestDailyLogLimit(t *testing.T) {
 	var diag bytes.Buffer
 	l := dailyLog{dir: dir, stderr: &diag, maxDays: 7}
 	synctest.Test(t, func(t *testing.T) {
-		path := filepath.Join(dir, time.Now().Format(time.DateOnly)+".log")
+		path := filepath.Join(dir, time.Now().In(logZone).Format(time.DateOnly)+".log")
 		if err := os.WriteFile(path, []byte("a"), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -85,7 +85,7 @@ func TestDailyLogLimit(t *testing.T) {
 		}
 		time.Sleep(24 * time.Hour)
 		l.Write([]byte("next"))
-		data, err := os.ReadFile(filepath.Join(dir, time.Now().Format(time.DateOnly)+".log"))
+		data, err := os.ReadFile(filepath.Join(dir, time.Now().In(logZone).Format(time.DateOnly)+".log"))
 		if err != nil || string(data) != "next" {
 			t.Fatal(err, string(data))
 		}
@@ -159,7 +159,7 @@ func TestWatchMissedReplacement(t *testing.T) {
 		w := configWatch{events: make(chan fsnotify.Event), verifyPeriodically: true}
 		start := time.Now()
 		done := make(chan bool, 1)
-		go func() { done <- w.wait(t.Context(), path, before, time.Hour) }()
+		go func() { done <- w.wait(t.Context(), func() bool { return fileChanged(path, before) }, time.Hour) }()
 		synctest.Wait()
 		interval := "5m"
 		if _, err := config.LoadAndSave(path, config.Overrides{Interval: &interval}); err != nil {

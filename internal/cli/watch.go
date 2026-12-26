@@ -44,8 +44,8 @@ func (w *configWatch) stop() {
 	*w = configWatch{}
 }
 
-func (w *configWatch) wait(ctx context.Context, path string, previous os.FileInfo, delay time.Duration) bool {
-	if fileChanged(path, previous) {
+func (w *configWatch) wait(ctx context.Context, changed func() bool, delay time.Duration) bool {
+	if changed() {
 		return true
 	}
 	timer := time.NewTimer(delay)
@@ -64,7 +64,7 @@ func (w *configWatch) wait(ctx context.Context, path string, previous os.FileInf
 		case <-ctx.Done():
 			return false
 		case <-timer.C:
-			return fileChanged(path, previous)
+			return changed()
 		case _, ok := <-w.events:
 			if !ok {
 				w.stop()
@@ -73,8 +73,16 @@ func (w *configWatch) wait(ctx context.Context, path string, previous os.FileInf
 			w.stop()
 		case <-poll:
 		}
-		if fileChanged(path, previous) {
+		if changed() {
 			return true
 		}
 	}
+}
+
+func fileChanged(path string, previous os.FileInfo) bool {
+	info, err := os.Stat(path)
+	if err != nil {
+		return previous != nil
+	}
+	return previous == nil || !os.SameFile(previous, info) || !previous.ModTime().Equal(info.ModTime()) || previous.Size() != info.Size()
 }

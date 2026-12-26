@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -25,18 +24,15 @@ func colors(w io.Writer) bool {
 	_, disabled := os.LookupEnv("NO_COLOR")
 	return ok && !disabled && os.Getenv("TERM") != "dumb" && terminal(f)
 }
-func autoLabel(ctx context.Context) string {
+func autoLabel(ctx context.Context, path string) string {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	var b bytes.Buffer
-	if autostart.Manage(ctx, "status", "", &b) != nil {
+	state, err := autostart.Inspect(ctx, path)
+	if err != nil {
 		return "未知"
 	}
-	s := b.String()
-	for _, word := range []string{"已启用", "已安装", "UnitFileState=enabled", "Ready", "Running", "Queued"} {
-		if strings.Contains(s, word) {
-			return "已开启"
-		}
+	if state.Enabled {
+		return "已开启"
 	}
 	return "未开启"
 }
@@ -94,12 +90,8 @@ func panel(ctx context.Context, w io.Writer, s srun.Session, c config.Config, ru
 	}
 	row("监测状态", state)
 	if c.Interval > 0 {
-		interval := c.Interval.String()
-		if c.Interval%time.Minute == 0 {
-			interval = fmt.Sprintf("%d 分钟", c.Interval/time.Minute)
-		}
-		row("检查间隔", interval)
+		row("检查间隔", durationText(c.Interval))
 	}
-	row("开机自启", autoLabel(ctx))
+	row("开机自启", autoLabel(ctx, c.Path))
 	line()
 }

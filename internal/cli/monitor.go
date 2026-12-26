@@ -10,17 +10,28 @@ import (
 	"szu-net/internal/srun"
 )
 
+type connectivity int
+
+const (
+	uncertain connectivity = iota
+	reachable
+	disconnected
+)
+
 type monitor struct {
-	session srun.Session
-	changed func() bool
-	cfg     config.Config
-	client  Client
-	log     *slog.Logger
-	probe   func(context.Context, config.Config) bool
-	delay   time.Duration
+	health    connectivity
+	reconnect *slog.Logger
+	session   srun.Session
+	changed   func() bool
+	cfg       config.Config
+	client    Client
+	log       *slog.Logger
+	probe     func(context.Context, config.Config) bool
+	delay     time.Duration
+	paused    bool
 }
 
-func (m *monitor) retry(err error) (srun.Result, time.Duration, error) {
+func (m *monitor) retry(log *slog.Logger, err error) (srun.Result, time.Duration, error) {
 	limit := m.cfg.BackoffCap()
 	if m.delay == 0 {
 		m.delay = min(20*time.Second, limit)
@@ -29,7 +40,10 @@ func (m *monitor) retry(err error) (srun.Result, time.Duration, error) {
 	} else {
 		m.delay *= 2
 	}
-	m.log.Warn("网络异常，等待复查", "原因", err, "等待", m.delay)
+	if m.health != disconnected {
+		m.health = uncertain
+	}
+	log.Warn(err.Error() + "，" + durationText(m.delay) + "后复查")
 	return "", m.delay, nil
 }
 
@@ -39,39 +53,65 @@ func (m *monitor) round(ctx context.Context) (srun.Result, time.Duration, error)
 	session, err := m.client.Status(ctx)
 	m.session = session
 	if err != nil {
-		return m.retry(err)
+		return m.retry(m.log, err)
 	}
 	if session.IP == "" || session.State != srun.Online && session.State != srun.Offline {
-		return m.retry(errors.New("门户状态未知"))
+		return m.retry(m.log, errors.New("门户状态未知"))
 	}
 	if session.State == srun.Online {
 		if m.probe(ctx, c) {
+			switch m.health {
+			case reachable:
+				m.log.Debug("当前已在线，外网连接正常")
+			case disconnected:
+				m.log.Info("外网连接已恢复")
+			default:
+				m.log.Info("当前已在线，外网连接正常")
+			}
+			m.health = reachable
 			m.delay = 0
 			return srun.AlreadyOnline, c.Interval, nil
 		}
 		if ctx.Err() != nil {
 			return "", 0, ctx.Err()
 		}
+		if m.paused && m.health != disconnected {
+			m.log.Warn("外网不可达，自动认证已暂停")
+		}
+		m.health = disconnected
+		if m.paused {
+			return "", c.Interval, nil
+		}
 		if m.changed != nil && m.changed() {
 			return "", 0, nil
 		}
 
-		m.log.Warn("外网持续不可达，尝试注销当前终端")
-		if _, err = m.client.Logout(ctx, c.Username); err != nil {
+		m.reconnect.Warn("外网持续不可达，尝试退出账号，确认离线后重新登录")
+		logout, err := m.client.Logout(ctx, c.Username)
+		if err != nil {
 			if ctx.Err() != nil {
 				return "", 0, err
 			}
-			return m.retry(err)
+			return m.retry(m.reconnect, err)
 		}
-		// Logout 已复查离线。登录时仍核对原 IP，避免切换网络后误操作。
+		m.reconnect.Info(authMessage(logout))
+	} else {
+		if m.health != disconnected {
+			m.log.Warn("校园网已离线")
+		}
+		m.health = disconnected
 	}
 	if ctx.Err() != nil {
 		return "", 0, ctx.Err()
+	}
+	if m.paused {
+		return "", c.Interval, nil
 	}
 	if m.changed != nil && m.changed() {
 		return "", 0, nil
 	}
 
+	m.reconnect.Debug("开始自动登录")
 	result, err := m.client.Login(ctx, c.Username, c.Password, session.IP)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -79,12 +119,17 @@ func (m *monitor) round(ctx context.Context) (srun.Result, time.Duration, error)
 		}
 		var failure *srun.Failure
 		if errors.Is(err, srun.ErrIPChanged) || errors.As(err, &failure) && failure.Temporary {
-			return m.retry(err)
+			return m.retry(m.reconnect, err)
 		}
 		return "", 0, err
 	}
 	if result != srun.LoggedIn && result != srun.AlreadyOnline {
 		return "", 0, errors.New("未知登录结果")
+	}
+	if result == srun.LoggedIn {
+		m.reconnect.Info("重新登录成功")
+	} else {
+		m.reconnect.Info("门户确认已在线")
 	}
 	m.delay = 0
 	return result, c.Interval, nil

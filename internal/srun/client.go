@@ -12,6 +12,7 @@ type Result string
 
 const (
 	LoggedIn      Result = "登录成功"
+	LoggedOut     Result = "注销成功"
 	AlreadyOnline Result = "已在线"
 )
 
@@ -155,7 +156,7 @@ func (c *Client) Logout(ctx context.Context, username string) (Result, error) {
 			break
 		}
 		if current.State == Offline {
-			return "注销成功", nil
+			return LoggedOut, nil
 		}
 	}
 	return "", &Failure{Step: logout, Reason: "未确认当前终端已离线", Submitted: true}

@@ -168,6 +168,10 @@ func TestLevels(t *testing.T) {
 		path := configFile(t, "log: {level: "+level+"}")
 		f := fake{login: func(context.Context) (srun.Result, error) { return srun.LoggedIn, nil }}
 		code, out, diag := execute(context.Background(), f, "-c", path)
+		data := readLogs(t)
+		if strings.Contains(data, "[INFO] [认证]") != (level == "debug" || level == "info") || (level == "warn" || level == "error") && data != "" {
+			t.Fatal(level, data)
+		}
 		if code != 0 || !strings.Contains(out, "登录成功") || strings.Contains(diag, "fake") || diag != "" {
 			t.Fatal(code, out, diag)
 		}
@@ -296,7 +300,7 @@ func TestDailyLogs(t *testing.T) {
 		t.Fatal(err)
 	}
 	synctest.Test(t, func(t *testing.T) {
-		now := time.Now()
+		now := time.Now().In(logZone)
 		name := func(delta int) string {
 			return filepath.Join(dir, now.AddDate(0, 0, delta).Format(time.DateOnly)+".log")
 		}

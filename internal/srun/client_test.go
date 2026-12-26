@@ -219,9 +219,3 @@ func TestSubmitTransport(t *testing.T) {
 		t.Fatal(err)
 	}
 }
-
-func NewTransportClient(transport http.RoundTripper, timeout time.Duration) *Client {
-	c := NewTestClient("https://portal.invalid", timeout)
-	c.http.Transport = transport
-	return c
-}

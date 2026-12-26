@@ -32,6 +32,10 @@ func New(timeout time.Duration) *Client {
 	transport.DisableKeepAlives = true
 	transport.Protocols = new(http.Protocols)
 	transport.Protocols.SetHTTP1(true)
+	return NewTransportClient(transport, timeout)
+}
+
+func NewTransportClient(transport http.RoundTripper, timeout time.Duration) *Client {
 	return &Client{base: "https://net.szu.edu.cn", http: &http.Client{
 		Timeout: timeout, Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },

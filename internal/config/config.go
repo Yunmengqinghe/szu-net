@@ -3,11 +3,9 @@ package config
 import (
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -119,23 +117,63 @@ func LoadAndSave(path string, o Overrides) (Config, error) {
 func StopMonitoring(path string, o Overrides) (Config, error) { return load(path, o, true, false) }
 
 func LoadStatus(path string) (Config, error) { return load(path, Overrides{}, false, false) }
+
+var ErrIncomplete = errors.New("配置尚未写完整")
+
+// Reload 区分明确清空凭据和编辑器截空、只写完部分字段的情况。
+func Reload(path string) (Config, error) {
+	fields := map[string]string{}
+	if _, _, err := readFile(path, fields); err != nil {
+		return Config{}, err
+	}
+	u, hasU := fields["username"]
+	pw, hasP := fields["password"]
+	if !hasU || !hasP {
+		return Config{}, ErrIncomplete
+	}
+	if strings.TrimSpace(u) == "" || pw == "" {
+		return Config{}, ErrMissingCredentials
+	}
+	if _, ok := fields["login.interval"]; !ok {
+		return Config{}, ErrIncomplete
+	}
+	return validate(path, fields, Overrides{})
+}
+
 func load(path string, o Overrides, save, requireCredentials bool) (Config, error) {
-	var c Config
-	defaults := defaultFields()
 	fields := map[string]string{}
 	useDefault := path == ""
 	path, doc, err := readFile(path, fields)
 	if err != nil {
 		return Config{}, err
 	}
-	c.Path = path
+	initial := useDefault && save && requireCredentials && fields["username"] == "" && fields["password"] == ""
+	c, err := validate(path, fields, o)
+	if err != nil {
+		return Config{}, err
+	}
+	if requireCredentials && (strings.TrimSpace(c.Username) == "" || c.Password == "") {
+		return Config{}, fmt.Errorf("%s: %w", path, ErrMissingCredentials)
+	}
 	if doc == nil {
-		c.initialPath = path
-		c.initialOptions = o
-	} else if useDefault && save && requireCredentials && fields["username"] == "" && fields["password"] == "" {
+		c.initialPath, c.initialOptions = path, o
+	} else if initial {
 		c.initialPath = path
 		c.initialOptions = Overrides{Username: o.Username, Password: o.Password}
+		o.Username, o.Password = nil, nil
 	}
+	if save && doc != nil && o != (Overrides{}) {
+		if err := saveOptions(path, doc, o, false); err != nil {
+			return Config{}, fmt.Errorf("无法保存配置: %w", err)
+		}
+	}
+	return c, nil
+}
+
+func validate(path string, fields map[string]string, o Overrides) (Config, error) {
+	c := Config{Path: path}
+	var err error
+	defaults := defaultFields()
 	for k, v := range o.fields() {
 		if v == nil {
 			continue
@@ -152,9 +190,6 @@ func load(path string, o Overrides, save, requireCredentials bool) (Config, erro
 		}
 	}
 	c.Username, c.Password, c.Level = fields["username"], fields["password"], fields["log.level"]
-	if requireCredentials && (strings.TrimSpace(c.Username) == "" || c.Password == "") {
-		return Config{}, fmt.Errorf("%s: %w", path, ErrMissingCredentials)
-	}
 	c.Timeout, err = time.ParseDuration(fields["login.timeout"])
 	if err != nil || c.Timeout <= 0 {
 		return Config{}, fmt.Errorf("%s: login.timeout 必须是正时长，例如 10s", path)
@@ -187,15 +222,6 @@ func load(path string, o Overrides, save, requireCredentials bool) (Config, erro
 	}
 	switch c.Level {
 	case "debug", "info", "warn", "error":
-		if c.initialPath != "" && doc != nil {
-			o.Username = nil
-			o.Password = nil
-		}
-		if save && doc != nil && o != (Overrides{}) {
-			if err := saveOptions(path, doc, o, false); err != nil {
-				return Config{}, fmt.Errorf("无法保存配置: %w", err)
-			}
-		}
 		return c, nil
 	default:
 		return Config{}, fmt.Errorf("%s: log.level 应为 debug、info、warn 或 error", path)
@@ -266,118 +292,6 @@ func writeConfig(path string, data []byte, replace bool) (bool, error) {
 	return true, nil
 }
 
-var lineNumber = regexp.MustCompile(`line [0-9]+`)
-
-func read(r io.Reader, fields map[string]string, doc *yaml.Node) error {
-	dec := yaml.NewDecoder(r)
-	if err := dec.Decode(doc); err != nil {
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		position := lineNumber.FindString(err.Error())
-		if position == "" {
-			position = "文件开头"
-		}
-		return fmt.Errorf("YAML 解析失败 (%s)，请检查编码及缩进", position)
-	}
-	if err := mapping(doc.Content[0], "", fields); err != nil {
-		return err
-	}
-	if err := dec.Decode(new(yaml.Node)); err != io.EOF {
-		return errors.New("第 2 个 YAML 文档无效，只允许一个文档")
-	}
-	return nil
-}
-
-// 仅取标量原文，避免账号前导零丢失，错误中不回显配置内容。
-func mapping(n *yaml.Node, prefix string, fields map[string]string) error {
-	if n.Kind != yaml.MappingNode {
-		return fmt.Errorf("第 %d 行需要键值映射", n.Line)
-	}
-	seen := make(map[string]bool)
-	for i := 0; i < len(n.Content); i += 2 {
-		key, value := n.Content[i], n.Content[i+1]
-		if key.Tag != "!!str" || strings.Contains(key.Value, ".") {
-			return fmt.Errorf("第 %d 行字段名无效", key.Line)
-		}
-		name := prefix + key.Value
-		if seen[name] {
-			return fmt.Errorf("第 %d 行字段重复", key.Line)
-		}
-		seen[name] = true
-		if value.Kind == yaml.ScalarNode && value.Value == "default" && name != "username" && name != "password" {
-			switch name {
-			case "login.interval", "login.timeout", "network.urls", "network.timeout", "network.attempts", "log.max_days", "log.level":
-				continue
-			}
-		}
-		switch name {
-		case "network", "login", "log":
-			if err := mapping(value, name+".", fields); err != nil {
-				return err
-			}
-		case "network.urls":
-			if value.Kind != yaml.SequenceNode || len(value.Content) == 0 {
-				return errors.New("network.urls 需要非空列表")
-			}
-			var list []string
-			for _, item := range value.Content {
-				if item.Kind != yaml.ScalarNode || strings.Contains(item.Value, ",") {
-					return errors.New("network.urls 地址格式错误")
-				}
-				list = append(list, item.Value)
-			}
-			fields[name] = strings.Join(list, ",")
-		case "network.timeout", "network.attempts", "username", "password", "login.interval", "login.timeout", "log.level", "log.max_days":
-			if value.Kind != yaml.ScalarNode || value.Tag == "!!null" || name == "log.max_days" && value.Tag != "!!int" {
-				return fmt.Errorf("第 %d 行 %s 类型错误", value.Line, name)
-			}
-			fields[name] = value.Value
-		case "login.retry_timeout":
-			// 旧配置中的退避上限不再生效。
-			continue
-		case "login.retry":
-			return fmt.Errorf("第 %d 行 login.retry 已停用，请删除该项", key.Line)
-		default:
-			return fmt.Errorf("第 %d 行存在未知字段", key.Line)
-		}
-	}
-	return nil
-}
-
-func keyIndex(n *yaml.Node, key string) int {
-	for i := 0; i < len(n.Content); i += 2 {
-		if n.Content[i].Value == key {
-			return i
-		}
-	}
-	return -1
-}
-
-func readFile(path string, fields map[string]string) (string, *yaml.Node, error) {
-	explicit := path != ""
-	if !explicit {
-		dir, err := UserDir()
-		if err != nil {
-			return "", nil, err
-		}
-		path = filepath.Join(dir, "config.yaml")
-	}
-	f, err := os.Open(path)
-	if !explicit && errors.Is(err, os.ErrNotExist) {
-		return path, nil, nil
-	}
-	if err != nil {
-		return "", nil, err
-	}
-	defer f.Close()
-	var doc yaml.Node
-	if err := read(f, fields, &doc); err != nil {
-		return "", nil, fmt.Errorf("%s: %w", path, err)
-	}
-	return path, &doc, nil
-}
-
 func ClearCredentials(path string) error {
 	path, doc, err := readFile(path, map[string]string{})
 	if err != nil || doc == nil {
@@ -400,46 +314,6 @@ func isZero(raw string) bool {
 	return err == nil && d == 0
 }
 
-func scalar(value string) *yaml.Node {
-	n := new(yaml.Node)
-	n.SetString(value)
-	return n
-}
-
-// 清除凭据时保留空字段。
-func update(n *yaml.Node, key, value string) bool {
-	i := keyIndex(n, key)
-	if i < 0 {
-		n.Content = append(n.Content, scalar(key), scalar(value))
-		i = len(n.Content) - 2
-	} else {
-		v := n.Content[i+1]
-		if v.Value == value {
-			return false
-		}
-		v.SetString(value)
-	}
-	if key == "username" || key == "password" {
-		n.Content[i+1].Style = yaml.DoubleQuotedStyle
-		return true
-	}
-	if value == "default" {
-		n.Content[i+1] = scalar(value)
-		return true
-	}
-	if key == "urls" {
-		list := &yaml.Node{Kind: yaml.SequenceNode}
-		for _, addr := range strings.Split(value, ",") {
-			list.Content = append(list.Content, scalar(addr))
-		}
-		n.Content[i+1] = list
-	}
-	if key == "max_days" || key == "attempts" || key == "interval" && value == "0" {
-		n.Content[i+1].Tag = "!!int"
-	}
-	return true
-}
-
 func resetField(name, raw string) bool {
 	if raw == "default" && name != "username" && name != "password" {
 		return true
@@ -451,62 +325,4 @@ func resetField(name, raw string) bool {
 		return raw == "0"
 	}
 	return false
-}
-
-func applyOptions(root *yaml.Node, o Overrides) bool {
-	changed := false
-	fields := o.fields()
-	for _, name := range []string{"username", "password", "login.interval", "login.timeout", "log.level", "log.max_days", "network.urls", "network.timeout", "network.attempts"} {
-		v := fields[name]
-		if v == nil {
-			continue
-		}
-		raw := *v
-		parent := root
-		section, key, nested := strings.Cut(name, ".")
-		if !nested {
-			key = name
-		} else {
-			if resetField(name, raw) {
-				raw = defaultFields()[name]
-			}
-			i := keyIndex(root, section)
-			if i < 0 {
-				if raw == "" {
-					continue
-				}
-				parent = &yaml.Node{Kind: yaml.MappingNode}
-				root.Content = append(root.Content, scalar(section), parent)
-			} else {
-				parent = root.Content[i+1]
-			}
-		}
-		if update(parent, key, raw) {
-			changed = true
-		}
-	}
-	return changed
-}
-
-func saveOptions(path string, doc *yaml.Node, o Overrides, clear bool) error {
-	if len(doc.Content) == 0 {
-		doc.Content = []*yaml.Node{{Kind: yaml.MappingNode}}
-	}
-	if clear {
-		empty := ""
-		o = Overrides{Username: &empty, Password: &empty}
-	}
-	if !applyOptions(doc.Content[0], o) {
-		return nil
-	}
-	data, err := yaml.Marshal(doc)
-	if err != nil {
-		return errors.New("无法编码配置")
-	}
-	target, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return err
-	}
-	_, err = writeConfig(target, data, true)
-	return err
 }

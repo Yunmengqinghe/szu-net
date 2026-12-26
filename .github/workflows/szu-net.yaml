@@ -10,6 +10,9 @@ on:
 permissions:
   contents: read
 
+env:
+  RELEASE_TARGETS: linux-amd64 windows-amd64 macos-arm64 openwrt-arm64
+
 jobs:
   check:
     strategy:
@@ -61,22 +64,31 @@ jobs:
           CGO_ENABLED: '0'
         run: |
           set -euo pipefail
+          version=dev
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            version=${GITHUB_REF_NAME#szu-net-}
+            [[ $version =~ ^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]]
+          fi
           mkdir -p dist
-          for target in linux-amd64 windows-amd64 macos-arm64 openwrt-arm64; do
+          echo "version $version" > dist/szu-net-checksums.txt
+          for target in $RELEASE_TARGETS; do
             export GOOS=${target%-*} GOARCH=${target#*-}
             if [[ $GOOS == macos ]]; then GOOS=darwin; fi
             if [[ $GOOS == openwrt ]]; then GOOS=linux; fi
             bin=szu-net
             if [[ $GOOS == windows ]]; then bin+=.exe; fi
             stage=$(mktemp -d)
-            go build -trimpath -ldflags="-s -w" -o "$stage/$bin" .
+            go build -trimpath -ldflags="-s -w -X szu-net/internal/cli.version=$version" -o "$stage/$bin" .
             python3 -m zipfile -c "dist/szu-net-$target.zip" "$stage/$bin"
             unzip -t "dist/szu-net-$target.zip"
+            (cd dist && sha256sum "szu-net-$target.zip") >> dist/szu-net-checksums.txt
           done
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: szu-net-packages
-          path: dist/szu-net-*.zip
+          path: |
+            dist/szu-net-*.zip
+            dist/szu-net-checksums.txt
           if-no-files-found: error
 
   release:
@@ -92,16 +104,20 @@ jobs:
           path: dist
       - name: Check complete release
         run: |
-          for target in linux-amd64 windows-amd64 macos-arm64 openwrt-arm64; do
-            unzip -t "dist/szu-net-$target.zip"
+          set -euo pipefail
+          cd dist
+          echo "version ${GITHUB_REF_NAME#szu-net-}" > expected.txt
+          for target in $RELEASE_TARGETS; do
+            unzip -t "szu-net-$target.zip"
+            sha256sum "szu-net-$target.zip" >> expected.txt
           done
+          cmp expected.txt szu-net-checksums.txt
+          diff <(awk 'NR>1 {print $2}' expected.txt | sort) <(ls -1 szu-net-*.zip | sort)
       - uses: softprops/action-gh-release@v3.1.1
         with:
           files: |
-            dist/szu-net-linux-amd64.zip
-            dist/szu-net-windows-amd64.zip
-            dist/szu-net-macos-arm64.zip
-            dist/szu-net-openwrt-arm64.zip
+            dist/szu-net-*.zip
+            dist/szu-net-checksums.txt
           fail_on_unmatched_files: true
           generate_release_notes: true
         env:

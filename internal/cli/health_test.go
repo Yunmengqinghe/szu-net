@@ -50,6 +50,15 @@ func TestLogoutBackoffAndLoginWait(t *testing.T) {
 			probes++
 			return probes == 3
 		})
+		data := readLogs(t)
+		for _, want := range []string{"[WARN] [重连] 外网持续不可达", "退出账号", "20 秒后复查", "[INFO] [重连] 已退出当前账号", "[INFO] [重连] 重新登录成功", "08:10:20 [INFO] [监测] 外网连接已恢复"} {
+			if !strings.Contains(data, want) {
+				t.Errorf("缺少 %q，日志为 %s", want, data)
+			}
+		}
+		if strings.Contains(data, "[认证]") || strings.Count(data, "外网连接已恢复") != 1 {
+			t.Fatal(data)
+		}
 		if code != 130 || probes != 3 || logouts != 2 || logins != 1 {
 			t.Fatal(code, probes, logouts, logins, out.String())
 		}

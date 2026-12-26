@@ -135,43 +135,45 @@ func TestBackgroundLifecycle(t *testing.T) {
 	})
 }
 
-// 不启用虚拟时钟。每轮进行一次真实配置替换，让原进程立即进入下一轮。
+// 每轮执行一次真实配置替换，虚拟时钟只加速等待。
 func TestBackgroundRealReload(t *testing.T) {
 	if os.Getenv("SZU_SOAK") != "reload" {
 		t.Skip("set SZU_SOAK=reload")
 	}
-	path := configFile(t, "login: {interval: 10m}")
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	var base sample
-	var checks, created int
-	portal := fake{status: func(context.Context) (srun.State, error) {
-		checks++
-		if checks%2000 == 0 {
-			s := measure(t, fmt.Sprintf("PID=%d checks=%d", os.Getpid(), checks), false)
-			if base.files == 0 {
-				base = s
+	synctest.Test(t, func(t *testing.T) {
+		path := configFile(t, "login: {interval: 10m}")
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var base sample
+		var checks, created int
+		portal := fake{status: func(context.Context) (srun.State, error) {
+			checks++
+			if checks%2000 == 0 {
+				s := measure(t, fmt.Sprintf("PID=%d checks=%d", os.Getpid(), checks), false)
+				if base.files == 0 {
+					base = s
+				}
+				if s.heap > base.heap+1<<20 || s.files > base.files+2 || s.routines > base.routines+2 {
+					t.Fatal("growth after reload", base, s)
+				}
 			}
-			if s.heap > base.heap+1<<20 || s.files > base.files+2 || s.routines > base.routines+2 {
-				t.Fatal("growth after reload", base, s)
+			if checks == 10001 {
+				cancel()
+				return srun.Unknown, nil
 			}
+			timeout := []string{"5s", "8s"}[checks%2]
+			if _, err := config.LoadAndSave(path, config.Overrides{Timeout: &timeout}); err != nil {
+				t.Fatal(err)
+			}
+			return srun.Online, nil
+		}}
+		makeClient := func(d time.Duration) Client {
+			created++
+			return &backgroundClient{recoveryClient: recoveryClient{fake: portal}, transport: srun.New(d)}
 		}
-		if checks == 10001 {
-			cancel()
-			return srun.Unknown, nil
+		code := run(ctx, []string{"-c", path}, makeClient, io.Discard, io.Discard, nil, func(context.Context, config.Config) bool { return true })
+		if code != 130 || created != 10001 {
+			t.Fatal(code, created)
 		}
-		timeout := []string{"5s", "8s"}[checks%2]
-		if _, err := config.LoadAndSave(path, config.Overrides{Timeout: &timeout}); err != nil {
-			t.Fatal(err)
-		}
-		return srun.Online, nil
-	}}
-	makeClient := func(d time.Duration) Client {
-		created++
-		return &backgroundClient{recoveryClient: recoveryClient{fake: portal}, transport: srun.New(d)}
-	}
-	code := run(ctx, []string{"-c", path}, makeClient, io.Discard, io.Discard, watchConfig, func(context.Context, config.Config) bool { return true })
-	if code != 130 || created != 10001 {
-		t.Fatal(code, created)
-	}
+	})
 }
