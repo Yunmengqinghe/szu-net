@@ -700,9 +700,8 @@ func TestPanelAutoLabel(t *testing.T) {
 
 // 卸载预览不需要网络，检查统一的标签输出。
 func TestUninstallPreviewOutput(t *testing.T) {
+	// 不覆盖 PATH：Windows 查询计划任务需要调用 powershell.exe。
 	path := configFile(t, "login: {interval: 5m}")
-	home := filepath.Dir(path)
-	t.Setenv("PATH", home)
 	var out, diag bytes.Buffer
 	if err := maintain(t.Context(), options{uninstall: true, path: path}, nil, &out, &diag); err != nil {
 		t.Fatal(err, out.String(), diag.String())
