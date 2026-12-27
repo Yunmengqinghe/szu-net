@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/url"
-	"regexp"
 	"strings"
 	"time"
 )
@@ -32,10 +31,11 @@ type Session struct {
 	Bytes, Seconds, Balance, Product string
 }
 
-var ErrIPChanged = errors.New("终端 IP 已变化，等待重新查询状态")
+func (s Session) Matches(username string) bool {
+	return s.Username != "" && (username == s.Username || s.domain != "" && username == s.Username+"@"+s.domain)
+}
 
-// 仅提取开头独立的 E 加四位数字，避免把门户回显的请求内容写入日志。
-var portalErrorCode = regexp.MustCompile(`^(E[0-9]{4})($|[:：,，\s])`)
+var ErrIPChanged = errors.New("终端 IP 已变化，等待重新查询状态")
 
 // 单次登录传空值，定时重连时核对本轮确认离线的 IP。
 func (c *Client) Login(ctx context.Context, username, password, offlineIP string) (Result, error) {
@@ -51,11 +51,12 @@ func (c *Client) Login(ctx context.Context, username, password, offlineIP string
 	if err != nil {
 		return "", err
 	}
-	if token["error"] == "ok" && strings.TrimSpace(token["challenge"]) == "" {
-		return "", &Failure{Step: "获取 challenge", Reason: "challenge 为空"}
+	challengeFailure := authFailure("获取 challenge", token, username, password)
+	if token["error"] != "ok" || challengeFailure.Kind != Unclassified {
+		return "", challengeFailure
 	}
-	if token["error"] != "ok" {
-		return "", errors.New("获取 challenge 失败：门户拒绝或 challenge 为空")
+	if strings.TrimSpace(token["challenge"]) == "" {
+		return "", &Failure{Step: "获取 challenge", Reason: "challenge 为空"}
 	}
 	params, err := loginParams(username, password, ip, token["challenge"])
 	if err != nil {
@@ -65,30 +66,10 @@ func (c *Client) Login(ctx context.Context, username, password, offlineIP string
 	if err != nil {
 		return "", err
 	}
-	if reply["res"] != "ok" || reply["error"] != "" && reply["error"] != "ok" {
-		// 只输出本地文案，门户返回的自由文本可能回显认证参数。
-		for _, code := range []string{reply["error"], reply["error_msg"]} {
-			switch code {
-			case "password_error", "username_error", "user_not_found", "user_password_error", "账号或密码错误", "用户名或密码错误", "密码错误":
-				return "", errors.New("账号或密码错误")
-			case "account_locked":
-				return "", errors.New("提交认证失败：账号已锁定")
-			case "user_must_modify_password":
-				return "", errors.New("提交认证失败：需要修改密码")
-			case "vcode_error":
-				return "", errors.New("提交认证失败：验证码错误")
-			}
-		}
-		for _, field := range []string{reply["error"], reply["error_msg"]} {
-			match := portalErrorCode.FindStringSubmatch(strings.TrimSpace(field))
-			if match != nil && !strings.Contains(username, match[1]) && !strings.Contains(password, match[1]) {
-				return "", errors.New("提交认证失败：门户拒绝认证（错误码 " + match[1] + "）")
-			}
-		}
-		if reply["error_msg"] != "" {
-			return "", errors.New("提交认证失败：门户拒绝认证，请在门户核对账号和认证要求")
-		}
-		return "", errors.New("提交认证失败：未知业务结果")
+	// 已识别的拒绝码与成功字段冲突时，不能将新凭据当作已验证并保存。
+	failure := authFailure(submit, reply, username, password)
+	if reply["res"] != "ok" || reply["error"] != "" && reply["error"] != "ok" || failure.Kind != Unclassified {
+		return "", failure
 	}
 	if reply["suc_msg"] == "ip_already_online_error" {
 		return AlreadyOnline, nil
@@ -105,6 +86,10 @@ func (c *Client) Status(ctx context.Context) (Session, error) {
 	reply, err := c.jsonp(ctx, "查询状态", "/cgi-bin/rad_user_info", q)
 	if err != nil {
 		return Session{}, err
+	}
+	// 状态查询也可能返回限频，不能将其当作普通未知状态后立即登录。
+	if limit := authFailure("查询状态", reply, "", ""); limit.Kind == RateLimited {
+		return Session{}, limit
 	}
 	// 依据深大 Portal.js，只认明确的离线错误码。
 	if reply["error"] == "ok" && strings.TrimSpace(reply["user_name"]) != "" {
@@ -132,7 +117,7 @@ func (c *Client) Logout(ctx context.Context, username string) (Result, error) {
 	if session.domain != "" {
 		account += "@" + session.domain
 	}
-	if username != session.Username && username != account {
+	if !session.Matches(username) {
 		return "", errors.New("在线账号与配置不匹配，未提交注销")
 	}
 	ip, err := c.ip(ctx)
@@ -150,6 +135,9 @@ func (c *Client) Logout(ctx context.Context, username string) (Result, error) {
 	if err != nil {
 		return "", err
 	}
+	if limit := authFailure(logout, reply, username, ""); limit.Kind == RateLimited {
+		return "", limit
+	}
 	if reply["error"] == "" {
 		return "", &Failure{Step: logout, Reason: "缺少门户确认", Submitted: true}
 	}
@@ -165,6 +153,9 @@ func (c *Client) Logout(ctx context.Context, username string) (Result, error) {
 		case <-time.After(time.Second):
 		}
 		current, err := c.Status(ctx)
+		if IsRateLimited(err) {
+			return "", err
+		}
 		if err != nil || current.IP != ip {
 			break
 		}

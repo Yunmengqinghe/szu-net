@@ -117,7 +117,7 @@ func usage(w io.Writer) {
   -t, --interval 时长        后台检查间隔，最短 5m，default 停止监测
   -T, --timeout 时长         门户请求超时
   --network-urls 地址列表    一个或多个 HTTPS 地址，用逗号分隔
-  --network-timeout 时长     单个网站的检测超时（默认 2s）
+  --network-timeout 时长     单个网站的检测超时（默认 3s）
   --network-attempts 次数    连续失败轮数 1 到 10
   --autostart 操作           enable 开启（未设间隔时用 15m）、disable 关闭、status 查询自启动
   --log-level 等级           debug、info、warn、error

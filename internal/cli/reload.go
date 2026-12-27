@@ -46,13 +46,7 @@ func (m *session) awaitNext(ctx context.Context, end time.Time, next time.Durati
 			continue
 		}
 		m.paused = false
-		if m.rejected != "" && (updated.Username != m.cfg.Username || updated.Password != m.cfg.Password) {
-			m.rejected = ""
-			m.resetFailures()
-			next = 0
-			m.settings.Info("凭据已更新，重新检查门户状态")
-		}
-		if wasPaused && !m.suspended() {
+		if wasPaused {
 			m.settings.Info("配置已修复，恢复自动认证")
 		}
 		changed := changedFields(m.cfg, updated)
@@ -65,14 +59,16 @@ func (m *session) awaitNext(ctx context.Context, end time.Time, next time.Durati
 		if m.cfg.Timeout != updated.Timeout {
 			m.client = m.newClient(updated.Timeout)
 		}
-		if next > 0 && m.delay == 0 && updated.Interval != m.cfg.Interval {
-			next = updated.Interval
-			if !m.cycleStart.IsZero() {
-				next = max(0, m.cycleStart.Add(updated.Interval).Sub(end))
-			}
-		}
+		scheduleChanged := updated.Interval != m.cfg.Interval || updated.Timeout != m.cfg.Timeout
 		m.files.configure(updated)
 		m.cfg = updated
+		if next > 0 && scheduleChanged {
+			next = updated.Interval
+			if !m.cycleStart.IsZero() {
+				// 用原轮结束时间重算，不能把已等过的时间再等一遍。
+				next = m.nextRetry(end)
+			}
+		}
 		m.publish(end.Add(next))
 		m.settings.Info("新配置已生效，" + changed)
 	}

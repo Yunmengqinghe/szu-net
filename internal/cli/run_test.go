@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -121,10 +122,10 @@ func TestPeriodicStatus(t *testing.T) {
 			if checks != 3 {
 				t.Fatal(checks)
 			}
-			return srun.AlreadyOnline, nil
+			return srun.LoggedIn, nil
 		}}
 		code, out, diag := execute(ctx, f, "--config", path, "-t", "5m")
-		if code != 130 || time.Since(start) != 10*time.Minute+20*time.Second || logins != 1 || checks != 4 || !strings.Contains(out, "已在线") {
+		if code != 130 || time.Since(start) != 15*time.Minute || logins != 1 || checks != 4 || !strings.Contains(out, "已在线") {
 			t.Fatal(checks, logins, code, out, diag)
 		}
 	})
@@ -178,7 +179,7 @@ func TestLevels(t *testing.T) {
 	}
 }
 
-func TestUnrecognizedState(t *testing.T) {
+func TestUnknownWithWorkingInternet(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		path := configFile(t, "")
 		ctx, cancel := context.WithCancel(context.Background())
@@ -190,7 +191,7 @@ func TestUnrecognizedState(t *testing.T) {
 				cancel()
 			}
 			return srun.State(99), nil
-		}, login: func(context.Context) (srun.Result, error) { t.Fatal("未知状态不应登录"); return "", nil }}
+		}, login: func(context.Context) (srun.Result, error) { t.Fatal("外网可用时不应登录"); return "", nil }}
 		if code, _, _ := execute(ctx, f, "-c", path, "--interval=5m"); code != 130 {
 			t.Fatal(code)
 		}
@@ -390,7 +391,7 @@ func TestLogFallback(t *testing.T) {
 	}
 }
 
-func TestStatusFailureBackoff(t *testing.T) {
+func TestStatusFailureLoginFallback(t *testing.T) {
 	path := configFile(t, "login: {interval: 5m}")
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
@@ -401,9 +402,17 @@ func TestStatusFailureBackoff(t *testing.T) {
 			checks = append(checks, int64(time.Since(start)/time.Second))
 			return srun.Unknown, errors.New("查询失败")
 		}}
-		code, _, _ := execute(ctx, f, "-c", path)
-		if code != 130 || !slices.Equal(checks, []int64{0, 20, 60}) {
-			t.Fatal(code, checks)
+		logins, probes := 0, 0
+		f.login = func(context.Context) (srun.Result, error) {
+			logins++
+			if logins < 3 {
+				return "", errors.New("获取 IP 失败")
+			}
+			return srun.LoggedIn, nil
+		}
+		code := run(ctx, []string{"-c", path}, func(time.Duration) Client { return f }, io.Discard, io.Discard, nil, func(context.Context, config.Config) bool { probes++; return false })
+		if code != 130 || !slices.Equal(checks, []int64{0, 20, 60}) || probes != 3 || logins != 3 {
+			t.Fatal(code, checks, probes, logins)
 		}
 	})
 }

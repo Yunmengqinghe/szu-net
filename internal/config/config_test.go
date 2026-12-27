@@ -196,7 +196,7 @@ func TestNetworkOverrides(t *testing.T) {
 			t.Fatal(err)
 		}
 		if reset {
-			if strings.Join(c.URLs, ",") != DefaultURLs || c.ProbeTimeout != 2*time.Second || c.Attempts != 1 {
+			if strings.Join(c.URLs, ",") != DefaultURLs || c.ProbeTimeout != 3*time.Second || c.Attempts != 1 {
 				t.Fatal("默认检测设置错误")
 			}
 		} else if strings.Join(c.URLs, ",") != urls || c.ProbeTimeout != 4*time.Second || c.Attempts != 2 {
@@ -234,7 +234,7 @@ func TestConcreteDefaults(t *testing.T) {
 		t.Fatal(err, string(data))
 	}
 	c, err := Load(path, Overrides{})
-	if err != nil || c.Interval != 0 || strings.Join(c.URLs, ",") != DefaultURLs || c.Timeout != 10*time.Second || c.Attempts != 1 || c.ProbeTimeout != 2*time.Second {
+	if err != nil || c.Interval != 0 || strings.Join(c.URLs, ",") != DefaultURLs || c.Timeout != 10*time.Second || c.Attempts != 1 || c.ProbeTimeout != 3*time.Second {
 		t.Fatal(err)
 	}
 }

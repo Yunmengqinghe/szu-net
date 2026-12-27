@@ -10,7 +10,7 @@ network:
   urls:
     - https://www.baidu.com
     - https://cn.bing.com
-  timeout: 2s
+  timeout: 3s
   attempts: 1
 
 log:

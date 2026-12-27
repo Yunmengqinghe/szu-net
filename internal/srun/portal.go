@@ -1,6 +1,7 @@
 package srun
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -57,12 +58,6 @@ func (f *Failure) Error() string {
 	return msg
 }
 
-// RecheckAfterLogin 只允许从查询状态重新开始，绝不直接重发提交。
-func RecheckAfterLogin(err error) bool {
-	var f *Failure
-	return errors.Is(err, ErrIPChanged) || errors.As(err, &f)
-}
-
 type guardKey struct{}
 
 var ErrSubmissionStopped = errors.New("配置或监测状态已变化，未提交请求")
@@ -77,16 +72,16 @@ func Retryable(err error) bool {
 	return errors.As(err, &f) && f.Temporary && !f.Submitted
 }
 
-func (c *Client) get(ctx context.Context, step, path string, q url.Values) (string, error) {
-	fail := func(reason string, temp bool) (string, error) {
-		return "", &Failure{step, reason, temp, step == submit || step == logout}
+func (c *Client) get(ctx context.Context, step, path string, q url.Values) ([]byte, error) {
+	fail := func(reason string, temp bool) ([]byte, error) {
+		return nil, &Failure{step, reason, temp, step == submit || step == logout}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path+"?"+q.Encode(), nil)
 	if err != nil {
 		return fail("请求地址无效", false)
 	}
 	// net/http 的错误可能附带完整 URL，不能直接返回给日志。
-	networkFailure := func(err error) (string, error) {
+	networkFailure := func(err error) ([]byte, error) {
 		if ctx.Err() != nil {
 			return fail("任务已取消", false)
 		}
@@ -102,7 +97,7 @@ func (c *Client) get(ctx context.Context, step, path string, q url.Values) (stri
 	}
 	if step == submit || step == logout {
 		if changed, _ := ctx.Value(guardKey{}).(func() bool); changed != nil && changed() {
-			return "", ErrSubmissionStopped
+			return nil, ErrSubmissionStopped
 		}
 	}
 	resp, err := c.http.Do(req)
@@ -114,14 +109,22 @@ func (c *Client) get(ctx context.Context, step, path string, q url.Values) (stri
 		return fail(fmt.Sprintf("HTTP %d", resp.StatusCode), resp.StatusCode/100 == 5)
 	}
 	const limit = 2 << 20
-	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil {
-		return networkFailure(err)
-	}
-	if len(data) > limit {
+	if resp.ContentLength > limit {
 		return fail("响应过大", false)
 	}
-	return strings.TrimSpace(string(data)), nil
+	// 已知长度时一次分配，保留 ReadFrom 检查 EOF 所需的空间。
+	// 即使长度未知或不准确，实际读取仍受相同上限约束。
+	var data bytes.Buffer
+	if resp.ContentLength > 0 {
+		data.Grow(int(resp.ContentLength) + bytes.MinRead)
+	}
+	if _, err := data.ReadFrom(io.LimitReader(resp.Body, limit+1)); err != nil {
+		return networkFailure(err)
+	}
+	if data.Len() > limit {
+		return fail("响应过大", false)
+	}
+	return bytes.TrimSpace(data.Bytes()), nil
 }
 
 var ipPattern = regexp.MustCompile(`\bip\s*:\s*"([^"]+)"`)
@@ -131,10 +134,12 @@ func (c *Client) ip(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	m := ipPattern.FindStringSubmatch(body)
-	if len(m) == 2 {
-		if ip, err := netip.ParseAddr(m[1]); err == nil && ip.Zone() == "" && !ip.IsUnspecified() {
-			return m[1], nil
+	m := ipPattern.FindSubmatch(body)
+	if len(m) == 2 && len(m[1]) <= 45 {
+		// Session 会跨周期保存，只复制 IP，避免持有整个门户页面。
+		addr := string(m[1])
+		if ip, err := netip.ParseAddr(addr); err == nil && ip.Zone() == "" && !ip.IsUnspecified() {
+			return addr, nil
 		}
 	}
 	return "", &Failure{Step: "获取 IP", Reason: "门户未返回有效 IP"}
@@ -145,14 +150,14 @@ func (c *Client) jsonp(ctx context.Context, step, path string, q url.Values) (ma
 	if err != nil {
 		return nil, err
 	}
-	payload, left := strings.CutPrefix(body, callback+"(")
-	payload, right := strings.CutSuffix(payload, ")")
+	payload, left := bytes.CutPrefix(body, []byte(callback+"("))
+	payload, right := bytes.CutSuffix(payload, []byte(")"))
 	malformed := &Failure{Step: step, Reason: "JSONP 格式异常", Submitted: step == submit || step == logout}
-	if !left || !right || !json.Valid([]byte(payload)) {
+	if !left || !right || !json.Valid(payload) {
 		return nil, malformed
 	}
 	// 常规结构体解码会忽略字段大小写并覆盖重复键，可能误判离线。
-	dec := json.NewDecoder(strings.NewReader(payload))
+	dec := json.NewDecoder(bytes.NewReader(payload))
 	if first, _ := dec.Token(); first != json.Delim('{') {
 		return nil, malformed
 	}
@@ -164,13 +169,20 @@ func (c *Client) jsonp(ctx context.Context, step, path string, q url.Values) (ma
 		}
 		name := key.(string)
 		switch strings.ToLower(name) {
-		case "error", "user_name", "domain", "challenge", "res", "error_msg", "suc_msg":
+		case "error", "ecode", "ploy_msg", "user_name", "domain", "challenge", "res", "error_msg", "suc_msg":
 			var value *string
 			_, duplicate := fields[name]
-			if duplicate || name != strings.ToLower(name) || dec.Decode(&value) != nil || value == nil {
+			if duplicate || name != strings.ToLower(name) || dec.Decode(&value) != nil {
 				return nil, malformed
 			}
-			fields[name] = *value
+			if value == nil {
+				if name != "ecode" && name != "ploy_msg" {
+					return nil, malformed
+				}
+				fields[name] = ""
+			} else {
+				fields[name] = *value
+			}
 		case "sum_bytes", "sum_seconds", "user_balance", "products_name":
 			var v any
 			dec.UseNumber()

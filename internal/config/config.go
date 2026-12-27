@@ -56,7 +56,7 @@ func UserDir() (string, error) {
 
 func defaultFields() map[string]string {
 	return map[string]string{
-		"network.urls": DefaultURLs, "network.timeout": "2s", "network.attempts": "1",
+		"network.urls": DefaultURLs, "network.timeout": "3s", "network.attempts": "1",
 		"login.interval": "0", "login.timeout": "10s",
 		"log.max_days": strconv.Itoa(platform.DefaultLogDays()), "log.level": "info",
 	}

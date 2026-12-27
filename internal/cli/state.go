@@ -50,18 +50,17 @@ func (m *session) publish(next time.Time) {
 		return
 	}
 	phase := "正常等待"
-	issue := m.lastIssue
 	switch {
 	case m.paused:
 		phase = "配置不完整，暂停认证"
-	case m.rejected != "":
-		phase, issue = "认证被拒，等待更新凭据", m.rejected
+	case time.Now().Before(m.authAfter):
+		phase = "等待恢复认证"
 	case m.delay > 0:
 		phase = "故障退避"
 	case m.failures > 0:
 		phase = "等待下一检测周期"
 	}
-	s := monitorState{Suspended: m.suspended(), Version: version, Phase: phase, Issue: issue, Next: next, Success: m.lastSuccess,
+	s := monitorState{Suspended: m.paused, Version: version, Phase: phase, Issue: m.lastIssue, Next: next, Success: m.lastSuccess,
 		Interval: m.cfg.Interval, Delay: m.delay, Failures: m.failures}
 	if err := m.state.write(s); err != nil && !m.stateFailed {
 		m.settings.Warn("无法更新监测状态", "原因", err)

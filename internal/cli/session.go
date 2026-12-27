@@ -7,9 +7,11 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"runtime/debug"
 	"time"
 
 	"szu-net/internal/config"
+	"szu-net/internal/platform"
 	"szu-net/internal/srun"
 )
 
@@ -43,6 +45,8 @@ func (m *session) loop(ctx context.Context, o options, verify bool, stdout, stde
 	var reportedOnline bool
 	var err error
 	first := true
+	trimIdle := m.cfg.Interval > 0 && platform.IsOpenWrt()
+	var lastTrim time.Time
 	var nextReport time.Time
 	for ctx.Err() == nil {
 		cfg := m.cfg
@@ -117,15 +121,18 @@ func (m *session) loop(ctx context.Context, o options, verify bool, stdout, stde
 		}
 		end := time.Now()
 		m.publish(end.Add(next))
-		if first && m.rejected != "" {
-			fmt.Fprintln(stderr, m.rejected+"，后台监测已启动，暂停自动认证，等待更新账号或密码")
-		}
 		if first && !o.logout {
 			m.reportStartup(ctx, result, stdout)
 			first = false
 		}
 		if cfg.Interval == 0 {
 			return 0
+		}
+		// 路由器大部分时间在等待。网络请求和启动输出完成后归还临时堆页。
+		// 配置变更导致立即复查时不回收，也不推迟原定的检查时间。
+		if trimIdle && next >= 20*time.Second && end.Sub(lastTrim) >= 20*time.Second {
+			debug.FreeOSMemory()
+			lastTrim = end
 		}
 		if !m.awaitNext(ctx, end, next) {
 			return 0
@@ -176,10 +183,10 @@ func (m *session) reportStartup(ctx context.Context, result srun.Result, stdout 
 		fmt.Fprintln(stdout, result)
 	}
 	if worker, ok := stdout.(*startup); ok && cfg.Interval > 0 {
-		if result == "" && m.rejected == "" {
+		if result == "" && m.failures > 0 {
 			fmt.Fprintln(stdout, "首轮检查未完成，将在后台重试")
 		}
-		if !shown && result != "" {
+		if !shown && (result != "" || m.health == reachable) {
 			fmt.Fprintln(stdout, "后台监测已启动")
 		}
 		worker.finish(0)

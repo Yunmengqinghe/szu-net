@@ -24,9 +24,10 @@ func TestRetriesRestartEveryInterval(t *testing.T) {
 		interval string
 		seconds  []int
 	}{
+		{"5m5s", []int{0, 20, 60, 140, 305, 325}},
 		{"5m", []int{0, 20, 60, 140, 300, 320, 360, 440, 600, 620}},
 		{"15m", []int{0, 20, 60, 140, 300, 600, 900, 920, 960, 1040, 1200, 1500, 1800, 1820}},
-		{"1h", []int{0, 20, 60, 140, 300, 600, 3600, 3620, 3660}},
+		{"1h", []int{0, 20, 60, 140, 300, 600, 900, 1200, 1500, 1800, 2100, 2400, 2700, 3000, 3300, 3600, 3620, 3660}},
 	} {
 		t.Run(tc.interval, func(t *testing.T) {
 			path := configFile(t, "login: {interval: "+tc.interval+"}")
@@ -52,61 +53,61 @@ func TestRetriesRestartEveryInterval(t *testing.T) {
 	}
 }
 
-func TestRejectedMonitorKeepsCheckingUntilCredentialChange(t *testing.T) {
-	path := configFile(t, "login: {interval: 5m}")
+func TestMonitorRetriesUncodedFailures(t *testing.T) {
+	path := configFile(t, "login: {interval: 15m}")
 	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 12*time.Minute)
+		ctx, cancel := context.WithTimeout(t.Context(), 31*time.Minute)
 		defer cancel()
-		var checks, logins int
-		c := recoveryClient{fake: fake{status: func(context.Context) (srun.State, error) {
+		failures := []string{"账号或密码错误", "账号已锁定", "需要修改密码", "验证码错误", "获取 challenge 失败", "生成认证字段失败"}
+		checks, logins := 0, 0
+		c := fake{status: func(context.Context) (srun.State, error) {
 			checks++
-			if checks == 2 {
-				s, active := activeState(path)
-				if !active || !strings.Contains(s.Phase, "认证被拒") || strings.Contains(s.Issue, "fake") {
-					t.Fatal(s, active)
-				}
-				if err := os.WriteFile(path, []byte("username: '001'\npassword: fake\nlogin: {interval: 5m}\n# edited"), 0600); err != nil {
-					t.Fatal(err)
-				}
-				return srun.Online, nil
-			}
-			if checks == 3 {
-				if logins != 1 {
-					t.Fatal(logins)
-				}
-				password := "updated"
-				if _, err := config.LoadAndSave(path, config.Overrides{Password: &password}); err != nil {
-					t.Fatal(err)
-				}
-			}
 			return srun.Offline, nil
-		}}, logout: func() (srun.Result, error) { t.Fatal("暂停时不应注销"); return "", nil }}
-		client := &changedPasswordClient{recoveryClient: c, login: func(password string) (srun.Result, error) {
+		}, login: func(context.Context) (srun.Result, error) {
 			logins++
-			if logins == 1 {
-				return "", errors.New("账号或密码错误")
+			if logins <= len(failures) {
+				return "", errors.New(failures[logins-1])
 			}
-			if password != "updated" {
-				t.Fatal("未读取新凭据")
+			if logins == len(failures)+1 {
+				return srun.LoggedIn, nil
+			}
+			s, active := activeState(path)
+			if !active || s.Suspended || s.Failures != 0 || s.Success.IsZero() {
+				t.Fatal(s, active)
 			}
 			cancel()
 			return srun.LoggedIn, nil
 		}}
-		var diag bytes.Buffer
-		code := run(ctx, []string{"-c", path}, func(time.Duration) Client { return client }, io.Discard, &diag, nil, func(context.Context, config.Config) bool { return false })
-		if code != 130 || checks != 4 || logins != 2 || !strings.Contains(diag.String(), "暂停自动认证") {
-			t.Fatal(code, checks, logins, diag.String())
+		code, _, _ := execute(ctx, c, "-c", path)
+		if code != 130 || checks != len(failures)+2 || checks != logins {
+			t.Fatal(code, checks, logins)
 		}
 	})
 }
 
-type changedPasswordClient struct {
-	recoveryClient
-	login func(string) (srun.Result, error)
-}
-
-func (c *changedPasswordClient) Login(_ context.Context, _, password, _ string) (srun.Result, error) {
-	return c.login(password)
+func TestRetryLeavesRoomForNextCycle(t *testing.T) {
+	path := configFile(t, "login: {interval: 5m}")
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 321*time.Second)
+		defer cancel()
+		start := time.Now()
+		var times []int
+		c := fake{login: func(ctx context.Context) (srun.Result, error) {
+			times = append(times, int(time.Since(start)/time.Second))
+			if len(times) == 2 {
+				<-ctx.Done()
+				if time.Since(start) != 290*time.Second {
+					t.Fatal(time.Since(start))
+				}
+				return "", ctx.Err()
+			}
+			return "", errors.New("认证失败")
+		}}
+		code, _, _ := execute(ctx, c, "-c", path)
+		if code != 130 || !slices.Equal(times, []int{0, 20, 300, 320}) {
+			t.Fatal(code, times)
+		}
+	})
 }
 
 func TestStatusMissingAndInvalidConfigRemainPaused(t *testing.T) {
@@ -280,7 +281,7 @@ func TestRunningStateDuringRetry(t *testing.T) {
 				}
 			}
 		})
-		execute(ctx, fake{status: func(context.Context) (srun.State, error) { return srun.Unknown, errors.New("门户超时") }}, "-c", path)
+		execute(ctx, fake{login: func(context.Context) (srun.Result, error) { return "", errors.New("门户超时") }}, "-c", path)
 		if _, active := activeState(path); active {
 			t.Fatal("退出后仍有监测状态")
 		}
@@ -318,4 +319,88 @@ func TestMissingConfigKeepsCanonicalPath(t *testing.T) {
 	if got := canonicalPath(path); got != want {
 		t.Fatalf("配置删除后路径变为 %q，期望 %q", got, want)
 	}
+}
+
+func TestUnclassifiedRejectionRechecksBeforeLogin(t *testing.T) {
+	path := configFile(t, "login: {interval: 15m}")
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		var events []string
+		submits := 0
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/srun_portal_success":
+				fmt.Fprint(w, `ip:"192.0.2.1"`)
+			case "/cgi-bin/rad_user_info":
+				events = append(events, "status "+time.Since(start).String())
+				fmt.Fprint(w, `callback({"error":"not_online_error"})`)
+			case "/cgi-bin/get_challenge":
+				fmt.Fprint(w, `callback({"error":"ok","challenge":"fixed"})`)
+			case "/cgi-bin/srun_portal":
+				events = append(events, "login "+time.Since(start).String())
+				submits++
+				switch submits {
+				case 1:
+					fmt.Fprint(w, `callback({"res":"fail","error_msg":"拒绝 fake"})`)
+				case 2:
+					fmt.Fprint(w, `callback({"res":"fail","error":"E1234"})`)
+				default:
+					fmt.Fprint(w, `callback({"res":"ok"})`)
+				}
+			default:
+				t.Fatal(r.URL.Path)
+			}
+		})
+		code := run(ctx, []string{"-c", path}, func(d time.Duration) Client {
+			return srun.NewTransportClient(localTransport{handler}, d)
+		}, io.Discard, io.Discard, nil, func(context.Context, config.Config) bool { return true })
+		want := []string{"status 0s", "login 0s", "status 20s", "login 20s", "status 1m0s", "login 1m0s"}
+		if code != 130 || !slices.Equal(events, want) {
+			t.Fatal(code, events)
+		}
+	})
+}
+
+func TestLoginWhenPortalStatusUnavailable(t *testing.T) {
+	path := configFile(t, "login: {interval: 15m}")
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		ips, checks, probes, submits := 0, 0, 0, 0
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/srun_portal_success":
+				ips++
+				if ips <= 2 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				fmt.Fprint(w, `ip:"192.0.2.1"`)
+			case "/cgi-bin/rad_user_info":
+				checks++
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case "/cgi-bin/get_challenge":
+				fmt.Fprint(w, `callback({"error":"ok","challenge":"fixed"})`)
+			case "/cgi-bin/srun_portal":
+				if r.URL.Query().Get("action") != "login" || r.URL.Query().Get("ip") != "192.0.2.1" {
+					t.Fatal("应使用重新取得的 IP 登录，不能注销")
+				}
+				submits++
+				fmt.Fprint(w, `callback({"res":"ok"})`)
+			default:
+				t.Fatal(r.URL.Path)
+			}
+		})
+		code := run(ctx, []string{"-c", path}, func(d time.Duration) Client {
+			return srun.NewTransportClient(localTransport{handler}, d)
+		}, io.Discard, io.Discard, nil, func(context.Context, config.Config) bool {
+			probes++
+			return false
+		})
+		if code != 130 || ips != 4 || checks != 1 || probes != 2 || submits != 1 {
+			t.Fatal(code, ips, checks, probes, submits)
+		}
+	})
 }

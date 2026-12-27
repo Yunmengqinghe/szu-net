@@ -51,7 +51,7 @@ func TestLogoutBackoffAndLoginWait(t *testing.T) {
 			return probes == 3
 		})
 		data := readLogs(t)
-		for _, want := range []string{"[WARN] [重连] 外网持续不可达", "退出账号", "20 秒后复查", "[INFO] [重连] 已退出当前账号", "[INFO] [重连] 重新登录成功", "08:10:20 [INFO] [监测] 外网连接已恢复"} {
+		for _, want := range []string{"[WARN] [重连] 外网持续不可达", "退出账号", "20 秒后重试", "[INFO] [重连] 已退出当前账号", "[INFO] [重连] 重新登录成功", "08:10:20 [INFO] [监测] 外网连接已恢复"} {
 			if !strings.Contains(data, want) {
 				t.Errorf("缺少 %q，日志为 %s", want, data)
 			}
@@ -146,7 +146,7 @@ func TestRecheckAfterUnconfirmedLogout(t *testing.T) {
 	}{
 		{"外网已恢复", srun.Online, 2, 0},
 		{"门户确认离线", srun.Offline, 1, 1},
-		{"门户状态未知", srun.Unknown, 1, 0},
+		{"门户状态未知", srun.Unknown, 2, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := configFile(t, "login: {interval: 5m}")
