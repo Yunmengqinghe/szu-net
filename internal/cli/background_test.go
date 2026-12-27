@@ -78,7 +78,7 @@ func TestDetachedLifecycle(t *testing.T) {
 			t.Fatalf("期望 %q，退出码 %d，context=%v，输出 %q", want, code, ctx.Err(), out.String())
 		}
 	}
-	call("1.00 GB")
+	call("1.07 GB")
 	if busy(path) {
 		t.Fatal("单次登录未退出")
 	}
@@ -105,7 +105,7 @@ func TestStatusPanel(t *testing.T) {
 	path := configFile(t, "")
 	var out bytes.Buffer
 	code := run(t.Context(), []string{"-s", "-c", path}, func(time.Duration) Client { return &demoClient{online: true} }, &out, &out, nil, func(context.Context, config.Config) bool { return true })
-	for _, want := range []string{"已在线", "001", "192.0.2.1", "1.00 GB", "1小时1分1秒", "¥ 0.00", "校园网", "可用", "未运行"} {
+	for _, want := range []string{"已在线", "001", "192.0.2.1", "1.07 GB", "1小时1分1秒", "¥ 0.00", "校园网", "可用", "未运行", "未开启"} {
 		if code != 0 || !strings.Contains(out.String(), want) {
 			t.Fatal(code, out.String())
 		}
@@ -114,6 +114,23 @@ func TestStatusPanel(t *testing.T) {
 	panel(t.Context(), w, srun.Session{State: srun.Offline, Product: "\033[1m"}, config.Config{}, false, "", monitorState{})
 	if !strings.Contains(w.String(), "\033[1;91m") || strings.Contains(w.String(), "产品名称") {
 		t.Fatal(w.String())
+	}
+}
+
+// 与门户 Utils.formatFlow 一致：按 1000 进位，保留两位小数。
+func TestFlowText(t *testing.T) {
+	for n, want := range map[float64]string{
+		0:            "0 B",
+		1073741824:   "1.07 GB",
+		747731894048: "747.73 GB",
+		500 << 20:    "524.29 MB",
+		999:          "999.00 B",
+		1000:         "1.00 KB",
+		1e15:         "1000.00 TB",
+	} {
+		if got := flowText(n); got != want {
+			t.Fatal(n, got, want)
+		}
 	}
 }
 

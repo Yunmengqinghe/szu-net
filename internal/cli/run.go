@@ -137,10 +137,12 @@ func dispatch(ctx context.Context, args []string, newClient func(time.Duration) 
 
 func manageStartup(ctx context.Context, o options, stdout, stderr io.Writer) int {
 	if o.autostart == "status" {
-		if err := autostart.Manage(ctx, o.autostart, o.path, stdout); err != nil {
+		state, err := autostart.Inspect(ctx, o.path)
+		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
+		printAutostart(stdout, state)
 		return 0
 	}
 	files := commandLogs(o.path, stderr)
@@ -156,8 +158,12 @@ func manageStartup(ctx context.Context, o options, stdout, stderr io.Writer) int
 	}
 	var resume bool
 	if o.autostart == "disable" {
-		if c, e := config.Load(o.path, config.Overrides{}); e == nil {
-			resume = c.Interval > 0 && busy(c.Path)
+		// 只有系统服务确实在运行时，关闭自启动才会停掉监测，需要转回普通后台。
+		service, e := autostart.Inspect(ctx, o.path)
+		if e != nil || service.Running {
+			if c, e := config.LoadStatus(o.path); e == nil {
+				resume = c.Interval > 0 && busy(c.Path)
+			}
 		}
 	}
 
@@ -201,7 +207,16 @@ func manageStartup(ctx context.Context, o options, stdout, stderr io.Writer) int
 			}
 		}
 	}
-	log.Info(action + "完成")
+	state, err := autostart.Inspect(ctx, o.path)
+	if err != nil {
+		// 操作已经生效，查询状态失败不能报告成操作失败。
+		state = autostart.State{Enabled: o.autostart == "enable"}
+		log.Warn(action+"完成，但无法确认状态", "原因", err)
+		fmt.Fprintln(stderr, "无法确认自启动状态：", err)
+	} else {
+		log.Info(action + "完成")
+	}
+	printAutostart(stdout, state)
 	if resume {
 		args := []string{}
 		if o.path != "" {
@@ -210,6 +225,23 @@ func manageStartup(ctx context.Context, o options, stdout, stderr io.Writer) int
 		return detach(ctx, args, stdout, stderr)
 	}
 	return 0
+}
+
+// 与状态面板的“开机自启”和监测状态保持一致，成功操作后总是打印。
+func printAutostart(out io.Writer, state autostart.State) {
+	if state.Enabled {
+		fmt.Fprintln(out, "自启动：已启用")
+	} else {
+		fmt.Fprintln(out, "自启动：未启用")
+	}
+	if !state.Installed {
+		return
+	}
+	if state.Running {
+		fmt.Fprintln(out, "服务：运行中")
+	} else {
+		fmt.Fprintln(out, "服务：未运行")
+	}
 }
 
 func runSession(ctx context.Context, o options, newClient func(time.Duration) Client, stdout, stderr io.Writer, watch func(string) *configWatch, probe func(context.Context, config.Config) bool) int {

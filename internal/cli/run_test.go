@@ -14,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"szu-net/internal/autostart"
 	"szu-net/internal/config"
 	"szu-net/internal/srun"
 )
@@ -562,6 +563,160 @@ func TestRejectedUpdateStopsBeforeMonitoring(t *testing.T) {
 	c, err := config.Load(path, config.Overrides{})
 	if code != 1 || !strings.Contains(diag, "账号或密码错误") || err != nil || c.Password != "previous" || busy(path) {
 		t.Fatal(code, diag, err)
+	}
+}
+
+func TestAutostartOutput(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("systemd stub")
+	}
+	if _, err := os.Stat("/etc/openwrt_release"); err == nil {
+		t.Skip("OpenWrt")
+	}
+	path := configFile(t, "login: {interval: 5m}")
+	dir := filepath.Dir(path)
+	t.Setenv("PATH", dir)
+	stub := "#!/bin/sh\ncase \"$*\" in\n  *show*) printf 'UnitFileState=enabled\\nActiveState=active\\n' ;;\nesac\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte(stub), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args      []string
+		want, not []string
+	}{
+		{[]string{"--autostart", "status"}, []string{"自启动：未启用"}, []string{"服务："}},
+		{[]string{"--autostart", "enable"}, []string{"自启动：已启用", "服务：运行中"}, nil},
+		{[]string{"--autostart", "status"}, []string{"自启动：已启用", "服务：运行中"}, nil},
+		{[]string{"--autostart", "disable"}, []string{"自启动：未启用"}, []string{"服务："}},
+		{[]string{"--autostart", "status"}, []string{"自启动：未启用"}, []string{"服务："}},
+	} {
+		code, out, diag := execute(t.Context(), fake{}, append([]string{"-c", path}, tc.args...)...)
+		ok := code == 0
+		for _, want := range tc.want {
+			ok = ok && strings.Contains(out, want)
+		}
+		for _, not := range tc.not {
+			ok = ok && !strings.Contains(out, not)
+		}
+		if !ok {
+			t.Fatal(tc.args, code, out, diag)
+		}
+	}
+}
+
+func skipNonSystemd(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("systemd stub")
+	}
+	if _, err := os.Stat("/etc/openwrt_release"); err == nil {
+		t.Skip("OpenWrt")
+	}
+}
+
+// 操作已生效但查询状态失败时，不能报告成操作失败。
+func TestAutostartStateQueryFailure(t *testing.T) {
+	skipNonSystemd(t)
+	path := configFile(t, "login: {interval: 5m}")
+	dir := filepath.Dir(path)
+	t.Setenv("PATH", dir)
+	if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\ncase \"$*\" in\n  *show*) exit 1 ;;\nesac\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	code, out, diag := execute(t.Context(), fake{}, "-c", path, "--autostart", "enable")
+	if code != 0 || !strings.Contains(out, "自启动：已启用") || strings.Contains(out, "服务：") || !strings.Contains(diag, "无法确认自启动状态") {
+		t.Fatal(code, out, diag)
+	}
+}
+
+// 注册失败时错误走 stderr 并返回非零，不打印成功状态。
+func TestAutostartFailure(t *testing.T) {
+	skipNonSystemd(t)
+	path := configFile(t, "login: {interval: 5m}")
+	dir := filepath.Dir(path)
+	t.Setenv("PATH", dir)
+	if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	code, out, diag := execute(t.Context(), fake{}, "-c", path, "--autostart", "enable")
+	if code != 1 || strings.Contains(out, "自启动：") || diag == "" {
+		t.Fatal(code, out, diag)
+	}
+}
+
+// 自启动服务未运行时关闭自启动，不应再派生一个普通后台进程。
+func TestAutostartDisableWithoutRunningService(t *testing.T) {
+	skipNonSystemd(t)
+	path := configFile(t, "login: {interval: 5m}")
+	dir := filepath.Dir(path)
+	t.Setenv("PATH", dir)
+	if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\ncase \"$*\" in\n  *show*) printf 'UnitFileState=enabled\\nActiveState=inactive\\n' ;;\nesac\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := autostart.Manage(t.Context(), "enable", path, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := acquire(canonicalPath(path) + ".lock")
+	if err != nil || lock == nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	code, out, diag := execute(t.Context(), fake{}, "-c", path, "--autostart", "disable")
+	if code != 0 || !strings.Contains(out, "自启动：未启用") || strings.Contains(out, "已有进程运行") {
+		t.Fatal(code, out, diag)
+	}
+}
+
+func TestPanelAutoLabel(t *testing.T) {
+	skipNonSystemd(t)
+	path := configFile(t, "login: {interval: 5m}")
+	dir := filepath.Dir(path)
+	t.Setenv("PATH", dir)
+	write := func(script string) {
+		if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("#!/bin/sh\nexit 0\n")
+	if got := autoLabel(t.Context(), path); got != "未开启" {
+		t.Fatal(got)
+	}
+	write("#!/bin/sh\ncase \"$*\" in\n  *show*) printf 'UnitFileState=enabled\\nActiveState=active\\n' ;;\nesac\nexit 0\n")
+	if err := autostart.Manage(t.Context(), "enable", path, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if got := autoLabel(t.Context(), path); got != "已开启（服务运行中）" {
+		t.Fatal(got)
+	}
+	write("#!/bin/sh\ncase \"$*\" in\n  *show*) printf 'UnitFileState=enabled\\nActiveState=inactive\\n' ;;\nesac\nexit 0\n")
+	if got := autoLabel(t.Context(), path); got != "已开启（服务未运行）" {
+		t.Fatal(got)
+	}
+	write("#!/bin/sh\nexit 1\n")
+	if got := autoLabel(t.Context(), path); got != "未知" {
+		t.Fatal(got)
+	}
+}
+
+// 卸载预览不需要网络，检查统一的标签输出。
+func TestUninstallPreviewOutput(t *testing.T) {
+	path := configFile(t, "login: {interval: 5m}")
+	home := filepath.Dir(path)
+	t.Setenv("PATH", home)
+	var out, diag bytes.Buffer
+	if err := maintain(t.Context(), options{uninstall: true, path: path}, nil, &out, &diag); err != nil {
+		t.Fatal(err, out.String(), diag.String())
+	}
+	s := out.String()
+	for _, want := range []string{"程序：", "配置：" + path, "监测：未运行", "自启动：未启用", "仅预览。核对路径后加 --yes 执行"} {
+		if !strings.Contains(s, want) {
+			t.Fatal(want, s)
+		}
+	}
+	for _, old := range []string{"程序  ", "配置  ", "监测 ", "已找到匹配的自启动项"} {
+		if strings.Contains(s, old) {
+			t.Fatal(old, s)
+		}
 	}
 }
 

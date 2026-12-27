@@ -65,9 +65,9 @@ func maintain(ctx context.Context, o options, newClient func(time.Duration) Clie
 			return err
 		}
 		log.Info("已获取最新稳定版", "版本", release.Version)
-		fmt.Fprintln(out, "当前版本", version)
-		fmt.Fprintln(out, "最新稳定版", release.Version)
-		fmt.Fprintln(out, "发行包", release.Asset)
+		fmt.Fprintln(out, "当前版本："+version)
+		fmt.Fprintln(out, "最新稳定版："+release.Version)
+		fmt.Fprintln(out, "发行包："+release.Asset)
 		if version == "dev" {
 			if o.upgrade {
 				return errors.New("开发构建无法自动比较版本，请手动安装发行版")
@@ -100,7 +100,7 @@ func maintain(ctx context.Context, o options, newClient func(time.Duration) Clie
 		return err
 	}
 	inst := installation{base: base, exe: exe, path: path}
-	fmt.Fprintf(out, "程序  %s\n配置  %s\n", exe, path)
+	fmt.Fprintf(out, "程序：%s\n配置：%s\n", exe, path)
 	if err = inst.inspect(ctx, o.purgeLogs); err != nil {
 		return err
 	}
@@ -110,10 +110,12 @@ func maintain(ctx context.Context, o options, newClient func(time.Duration) Clie
 	} else if inst.background {
 		state = "普通后台运行中"
 	}
-	fmt.Fprintln(out, "监测 ", state)
-	if inst.service.Installed {
-		fmt.Fprintln(out, "已找到匹配的自启动项")
+	fmt.Fprintln(out, "监测："+state)
+	auto := "未启用"
+	if inst.service.Enabled {
+		auto = "已启用"
 	}
+	fmt.Fprintln(out, "自启动："+auto)
 	if o.uninstall {
 		fmt.Fprintln(out, "卸载将停止监测、移除匹配的自启动项和程序")
 		if o.logout {

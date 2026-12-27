@@ -73,10 +73,13 @@ func TestLinuxLifecycle(t *testing.T) {
 			}
 		}
 	}
-	for _, want := range []string{"--user enable szu-net.service", "--user restart szu-net.service", "已启用自启动", "服务运行中", "--user disable --now", "未启用自启动"} {
+	for _, want := range []string{"--user enable szu-net.service", "--user restart szu-net.service", "--user disable --now"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatal(want, out.String())
 		}
+	}
+	if strings.Contains(out.String(), "自启动") {
+		t.Fatal("状态文案应由命令行输出", out.String())
 	}
 }
 

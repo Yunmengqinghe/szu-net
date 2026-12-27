@@ -19,23 +19,8 @@ func domain() string { return "gui/" + fmt.Sprint(os.Getuid()) }
 
 func Manage(ctx context.Context, action, path string, out io.Writer) error {
 	if action == "status" {
-		state, err := Inspect(ctx, path)
-		if err != nil {
-			return err
-		}
-		if state.Enabled {
-			fmt.Fprintln(out, "已启用自启动")
-		} else {
-			fmt.Fprintln(out, "未启用自启动")
-		}
-		if state.Installed {
-			if state.Running {
-				fmt.Fprintln(out, "服务运行中")
-			} else {
-				fmt.Fprintln(out, "服务未运行")
-			}
-		}
-		return nil
+		_, err := Inspect(ctx, path)
+		return err
 	}
 	t, err := resolve(path)
 	if err != nil {
@@ -50,7 +35,6 @@ func Manage(ctx context.Context, action, path string, out io.Writer) error {
 	}
 	if !found && action != "enable" {
 		if action == "disable" {
-			fmt.Fprintln(out, "未启用自启动")
 			return nil
 		}
 		return errors.New("未安装自启动")

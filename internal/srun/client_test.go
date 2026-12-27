@@ -93,6 +93,31 @@ func TestNumericPortalFields(t *testing.T) {
 	}
 }
 
+// E0000、字符串 "0" 与数字 0 都表示门户没有报错。
+func TestZeroErrorCodes(t *testing.T) {
+	for _, challenge := range []string{
+		`callback({"challenge":"fixed","ecode":"E0000","error":"ok","ploy_msg":"E0000: ok"})`,
+		`callback({"challenge":"fixed","ecode":0,"error":"ok"})`,
+		`callback({"challenge":"fixed","ecode":"0","error":"ok"})`,
+	} {
+		c := portal(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/srun_portal_success":
+				fmt.Fprint(w, ipBody)
+			case "/cgi-bin/get_challenge":
+				fmt.Fprint(w, challenge)
+			case "/cgi-bin/srun_portal":
+				fmt.Fprint(w, `callback({"res":"ok","ecode":0,"ploy_msg":"E0000"})`)
+			default:
+				t.Error(r.URL.Path)
+			}
+		})
+		if got, err := c.Login(context.Background(), "001", "fake", ""); err != nil || got != LoggedIn {
+			t.Fatal(challenge, got, err)
+		}
+	}
+}
+
 func TestResponses(t *testing.T) {
 	for _, tc := range []struct {
 		step  int32
@@ -189,6 +214,9 @@ func TestStatus(t *testing.T) {
 		`callback({"error":"not_online_error","code":0})`:          Unknown,
 		`callback({"error":"ok","user_name":"001"})`:               Online,
 		`callback({"error":"not_online_error"})`:                   Offline,
+		`callback({"error":"not_online_error","ecode":0})`:         Offline,
+		`callback({"error":"not_online_error","ecode":"0"})`:       Offline,
+		`callback({"error":"not_online_error","ecode":null})`:      Offline,
 		`callback({"error":"ok"})`:                                 Unknown,
 		`callback({"error":"not_online_error","user_name":"001"})`: Unknown,
 		`callback({"error":"other"})`:                              Unknown,

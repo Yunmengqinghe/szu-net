@@ -25,16 +25,21 @@ func colors(w io.Writer) bool {
 	return ok && !disabled && os.Getenv("TERM") != "dumb" && terminal(f)
 }
 func autoLabel(ctx context.Context, path string) string {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	// Windows 下查询计划任务需要启动 PowerShell，2 秒可能不够。
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	state, err := autostart.Inspect(ctx, path)
 	if err != nil {
 		return "未知"
 	}
-	if state.Enabled {
-		return "已开启"
+	switch {
+	case !state.Enabled:
+		return "未开启"
+	case state.Running:
+		return "已开启（服务运行中）"
+	default:
+		return "已开启（服务未运行）"
 	}
-	return "未开启"
 }
 func panel(ctx context.Context, w io.Writer, s srun.Session, c config.Config, running bool, network string, snapshot monitorState) {
 	color := colors(w)
@@ -73,7 +78,7 @@ func panel(ctx context.Context, w io.Writer, s srun.Session, c config.Config, ru
 		return n, e == nil && !math.IsNaN(n) && !math.IsInf(n, 0)
 	}
 	if n, ok := number(s.Bytes); ok && n >= 0 {
-		row("已用流量", fmt.Sprintf("%.2f GB", n/(1<<30)))
+		row("已用流量", flowText(n))
 	}
 	if n, e := strconv.ParseUint(s.Seconds, 10, 64); e == nil {
 		row("已用时长", fmt.Sprintf("%d小时%d分%d秒", n/3600, n/60%60, n%60))
@@ -117,4 +122,17 @@ func panel(ctx context.Context, w io.Writer, s srun.Session, c config.Config, ru
 	}
 	row("开机自启", autoLabel(ctx, c.Path))
 	line()
+}
+
+// 与门户 Utils.formatFlow 一致：TrafficCarry 为 1000，按 1000 进位并保留两位小数。
+func flowText(n float64) string {
+	if n == 0 {
+		return "0 B"
+	}
+	units := [...]string{"B", "KB", "MB", "GB", "TB"}
+	i := 0
+	for i < len(units)-1 && n >= math.Pow(1000, float64(i+1)) {
+		i++
+	}
+	return fmt.Sprintf("%.2f %s", n/math.Pow(1000, float64(i)), units[i])
 }

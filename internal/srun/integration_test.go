@@ -96,7 +96,7 @@ func TestPortalFlow(t *testing.T) {
 			}
 			var out, diag bytes.Buffer
 			code := cli.Run(ctx, args, func(d time.Duration) cli.Client { return srun.NewTestClient(srv.URL, d) }, &out, &diag)
-			if mode == "online" && (!strings.Contains(out.String(), "1.00 GB") || !strings.Contains(out.String(), "1小时1分1秒") || !strings.Contains(out.String(), "¥ 0.00") || !strings.Contains(out.String(), "校园网")) {
+			if mode == "online" && (!strings.Contains(out.String(), "1.07 GB") || !strings.Contains(out.String(), "1小时1分1秒") || !strings.Contains(out.String(), "¥ 0.00") || !strings.Contains(out.String(), "校园网")) {
 				t.Fatal(out.String())
 			}
 			if mode == "online" || mode == "unknown" {
