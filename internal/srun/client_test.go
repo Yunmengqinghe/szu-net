@@ -69,6 +69,30 @@ func TestLogin(t *testing.T) {
 	}
 }
 
+// 门户会在 challenge、状态和提交响应里返回数字字段（如 "ecode":0），不能当作 JSONP 格式异常。
+func TestNumericPortalFields(t *testing.T) {
+	c := portal(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/srun_portal_success":
+			fmt.Fprint(w, ipBody)
+		case "/cgi-bin/get_challenge":
+			fmt.Fprint(w, `callback({"challenge":"fixed","client_ip":"192.0.2.1","ecode":0,"error":"ok","error_msg":"","expire":"60","res":"ok","srun_ver":"SRunCGIAuthIntfSvr V1.18","st":1798353161})`)
+		case "/cgi-bin/srun_portal":
+			fmt.Fprint(w, `callback({"ecode":0,"error":"ok","error_msg":"","res":"ok"})`)
+		case "/cgi-bin/rad_user_info":
+			fmt.Fprint(w, `callback({"ecode":0,"error":"ok","error_msg":"","res":"ok","user_name":"001","sum_bytes":1024})`)
+		default:
+			t.Error(r.URL)
+		}
+	})
+	if got, err := c.Login(context.Background(), "001", "fake", ""); err != nil || got != LoggedIn {
+		t.Fatal(got, err)
+	}
+	if s, err := c.Status(context.Background()); err != nil || s.State != Online || s.Username != "001" || s.Bytes != "1024" {
+		t.Fatal(s, err)
+	}
+}
+
 func TestResponses(t *testing.T) {
 	for _, tc := range []struct {
 		step  int32

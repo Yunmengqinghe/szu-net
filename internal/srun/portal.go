@@ -170,19 +170,13 @@ func (c *Client) jsonp(ctx context.Context, step, path string, q url.Values) (ma
 		name := key.(string)
 		switch strings.ToLower(name) {
 		case "error", "ecode", "ploy_msg", "user_name", "domain", "challenge", "res", "error_msg", "suc_msg":
-			var value *string
+			// 门户的 ecode 等字段会返回数字（如 "ecode":0），按文本统一处理。
+			value, ok := decodeText(dec, name == "ecode" || name == "ploy_msg")
 			_, duplicate := fields[name]
-			if duplicate || name != strings.ToLower(name) || dec.Decode(&value) != nil {
+			if !ok || duplicate || name != strings.ToLower(name) {
 				return nil, malformed
 			}
-			if value == nil {
-				if name != "ecode" && name != "ploy_msg" {
-					return nil, malformed
-				}
-				fields[name] = ""
-			} else {
-				fields[name] = *value
-			}
+			fields[name] = value
 		case "sum_bytes", "sum_seconds", "user_balance", "products_name":
 			var v any
 			dec.UseNumber()
@@ -206,4 +200,22 @@ func (c *Client) jsonp(ctx context.Context, step, path string, q url.Values) (ma
 		}
 	}
 	return fields, nil
+}
+
+// decodeText 只接受字符串和数字，null 仅在 allowNull 时视为空。
+func decodeText(dec *json.Decoder, allowNull bool) (string, bool) {
+	var v any
+	dec.UseNumber()
+	if dec.Decode(&v) != nil {
+		return "", false
+	}
+	switch x := v.(type) {
+	case string:
+		return x, true
+	case json.Number:
+		return x.String(), true
+	case nil:
+		return "", allowNull
+	}
+	return "", false
 }

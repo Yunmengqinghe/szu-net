@@ -106,7 +106,8 @@ func authFailure(step string, reply map[string]string, username, password string
 	}
 	for _, key := range keys {
 		value := strings.TrimSpace(reply[key])
-		if value == "" || value == "ok" || strings.HasPrefix(value, "E0000") {
+		// ecode 以数字 0 或 E0000 表示没有错误。
+		if value == "" || value == "ok" || value == "0" || strings.HasPrefix(value, "E0000") {
 			continue
 		}
 		if key != "error" {

@@ -65,7 +65,9 @@ func maintain(ctx context.Context, o options, newClient func(time.Duration) Clie
 			return err
 		}
 		log.Info("已获取最新稳定版", "版本", release.Version)
-		fmt.Fprintln(out, "当前版本", version, "最新稳定版", release.Version, release.Asset)
+		fmt.Fprintln(out, "当前版本", version)
+		fmt.Fprintln(out, "最新稳定版", release.Version)
+		fmt.Fprintln(out, "发行包", release.Asset)
 		if version == "dev" {
 			if o.upgrade {
 				return errors.New("开发构建无法自动比较版本，请手动安装发行版")
